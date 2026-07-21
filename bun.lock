@@ -89,6 +89,20 @@
         "vite": "6.0.11",
       },
     },
+    "apps/writer": {
+      "name": "scrapito-writer",
+      "version": "1.0.0",
+      "dependencies": {
+        "@scrapito/catalog": "workspace:*",
+        "@scrapito/contracts": "workspace:*",
+        "hono": "4.6.14",
+        "zod": "3.24.1",
+      },
+      "devDependencies": {
+        "@types/bun": "1.1.14",
+        "typescript": "5.7.2",
+      },
+    },
     "packages/catalog": {
       "name": "@scrapito/catalog",
       "version": "1.0.0",
@@ -897,6 +911,8 @@
     "safe-stable-stringify": ["safe-stable-stringify@2.5.0", "", {}, "sha512-b3rppTKm9T+PsVCBEOUR46GWI7fdOs00VKZ1+9c1EWDaDMvjQc6tUwuFyIprgGgTcWoVHSKrU8H31ZHA2e0RHA=="],
 
     "scheduler": ["scheduler@0.25.0", "", {}, "sha512-xFVuu11jh+xcO7JOAGJNOXld8/TcEHK/4CituBUeUb5hqxJLj9YuemAEuvm9gQ/+pgXYfbQuqAkiYu+u7YEsNA=="],
+
+    "scrapito-writer": ["scrapito-writer@workspace:apps/writer"],
 
     "semver": ["semver@6.3.1", "", { "bin": { "semver": "bin/semver.js" } }, "sha512-BR7VvDCVHO+q2xBEWskxS6DJE1qRnb7DxzUrogb71CWoSficBxYsiAGd+Kl0mmq/MprG9yArRkyrQxTO6XjMzA=="],
 

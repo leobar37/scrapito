@@ -30,6 +30,9 @@ export const CanonicalUrlSchema = z
 /** Integer céntimos (1/100 of a Sol). Non-negative. */
 export const CentsSchema = z.number().int().nonnegative();
 
+const ContentIdentityHashSchema = z.string().regex(/^sha256:identity-v1:[0-9a-f]{64}$/, "expected sha256:identity-v1:<64 lowercase hex>");
+const PriceFingerprintHashSchema = z.string().regex(/^sha256:price-v1:[0-9a-f]{64}$/, "expected sha256:price-v1:<64 lowercase hex>");
+
 export const ImageInputSchema = z.object({
   /** Fully-qualified canonical HTTPS image URL on an allowlisted CDN host. */
   url: CanonicalUrlSchema,
@@ -107,6 +110,10 @@ export const ProductInputSchema = z.object({
    * (validated detail/SSR payload). List pages, JSON-LD fallback, and incomplete
    * detail payloads MUST leave this false. */
   variantsObserved: z.boolean().default(false),
+  /** sha256:identity-v1 content identity hash computed by content-hash.ts. */
+  contentIdentityHash: ContentIdentityHashSchema.optional(),
+  /** sha256:price-v1 price fingerprint hash; optional and non-enforced in v1. */
+  priceFingerprintHash: PriceFingerprintHashSchema.optional(),
   /** SHA-256 of the source payload for change detection. */
   sourceHash: z.string().min(1).optional(),
   /** URL the product was captured from (may differ from canonicalUrl). */

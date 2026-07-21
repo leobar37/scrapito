@@ -1,7 +1,7 @@
 ---
 id: P-003
 title: apps/writer Hono server + remote write contract
-status: pending
+status: completed
 phase_type: implementation
 entry_criteria: "P-002 completed; P-004 cannot start until P-003 establishes the routes P-004 will hit, but P-004's POST /v1/admin/tokens and DELETE /v1/admin/tokens/:id are stubbed in P-003 to let P-004 be integratable"
 exit_criteria: "apps/writer package exists in workspace with package.json declaring it; apps/writer/src/serve.ts binds only to WRITER_HOST (rejects 0.0.0.0); apps/writer/src/app.ts mounts POST /v1/snapshots GET /v1/me POST /v1/runs/heartbeat POST /v1/runs/finish; apps/writer/src/routes/snapshots.ts calls CatalogStore.productSnapshot through openIngestWriter; apps/writer/src/hash-policy.ts refuses hashes whose algorithm isn't currently active; apps/writer/src/auth.ts implements bearer token validation with constant-time SHA-256 compare (token persistence stubbed until P-004 wires the DB layer); apps/writer/src/rate-limit.ts implements in-memory token-bucket per (sha_prefix, route); tests/integration/writer.test.ts runs the full HTTP-driven pipeline end-to-end"

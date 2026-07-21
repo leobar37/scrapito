@@ -275,7 +275,7 @@ Three fields are **optional in v1** but their presence is preferred:
 
 | Hash | Version constant | Algorithm |
 | --- | --- | --- |
-| identityHash | `identity-v1` | `sha256(\`${storeId}|${externalId.toLowerCase()}\`)` |
+| identityHash | `identity-v1` | `sha256(\`${storeId}:${externalId.toLowerCase()}\`)` |
 | contentIdentityHash | `identity-v1` | `sha256(canonicalize(product))` per `content-hash.ts` |
 | priceFingerprintHash | `price-v1` | `sha256(JSON.stringify({regular,offer,card}))` |
 

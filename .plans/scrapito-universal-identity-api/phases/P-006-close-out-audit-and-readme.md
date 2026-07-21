@@ -1,7 +1,7 @@
 ---
 id: P-006
 title: Close-out audit + README update + boundary tests
-status: pending
+status: completed
 phase_type: validation
 entry_criteria: "P-001 P-002 P-003 P-004 P-005 all completed; bun run test passes across the workspace; bun run typecheck passes across the workspace"
 exit_criteria: "reports/scrapito-universal-identity-api-impl-audit.md exists mirroring the structure of reports/scrapito-price-history-write-path-audit.md; README.md updated with a Remote writer section linking to api-spec.md flow-diagrams.md and the SDK example; tests/integration/security.test.ts extended asserting apps/api does not import apps/writer and apps/web does not import apps/writer; planner-checklist.js phase state updated to completed for all six phases in .state/checklist.json (derived cache); close-out audit inspector confirms every FR/NFR has an asserted-by-test path"

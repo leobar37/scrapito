@@ -9,7 +9,18 @@
  */
 import type { Database } from "bun:sqlite";
 import type { SQLQueryBindings } from "bun:sqlite";
-import type { CategoryInput, ImageInput, ProductInput, StoreId, VariantInput } from "@scrapito/contracts";
+import type {
+  CategoryInput,
+  ImageInput,
+  PriceInsertReason,
+  ProductInput,
+  StoreId,
+  VariantInput,
+} from "@scrapito/contracts";
+import {
+  computeContentIdentityHashV1,
+  identityHash,
+} from "@scrapito/contracts";
 import type { ImageDestinationKind, ImageSourceTargetRow, ImageSourceRow, PriceRow, ProductRow, VariantRow } from "../rows.ts";
 
 export interface SnapshotOptions {
@@ -17,11 +28,15 @@ export interface SnapshotOptions {
   coverageId?: number;
 }
 
+
+
 export interface SnapshotResult {
   productId: number;
   created: boolean;
   priceInserted: boolean;
   priceObservationId: number;
+  /** Server-computed discriminator for the price_write step (FR-011). */
+  priceInsertReason?: PriceInsertReason;
   sightingId: number | null;
   sightingInserted: boolean;
   variantsUpserted: number;
@@ -64,12 +79,31 @@ export class CatalogStore {
       if (options.coverageId != null) {
         this.assertCoverage(options.coverageId, runId, store);
       }
-      const { id: productId, created } = this.upsertProduct(store, input, now);
+      // FR-006 / FR-012: read products.source_hash BEFORE upsert so we can
+      // tell the price-write path whether content actually changed on this
+      // re-run (vs. a re-run where price changed but content was stable).
+      const prevProductSourceHash = this.productSourceHashFor(store, input.externalId);
+      // Canonical contentIdentityHashV1 over the freshly-validated input —
+      // shared between products.source_hash and price_observations.source_hash
+      // so both columns agree on "the same content identity, two rows".
+      const currentContentIdentityHash = computeContentIdentityHashV1(input);
+      const { id: productId, created } = this.upsertProduct(
+        store,
+        input,
+        now,
+        currentContentIdentityHash,
+      );
       for (const cat of input.categories) {
         const categoryId = this.upsertCategory(store, cat);
         this.linkProductCategory(productId, categoryId);
       }
-      const price = this.maybeInsertPrice(productId, input, now);
+      const price = this.maybeInsertPrice(productId, input, now, {
+        prevProductSourceHash,
+        canonicalContentIdentityHash: currentContentIdentityHash,
+        // Forward the SDK's price fingerprint when present — kept optional so
+        // legacy callers without PriceFingerprintHash keep working.
+        priceFingerprintHash: input.priceFingerprintHash,
+      });
       const sighting =
         options.coverageId == null
           ? { id: null, inserted: false }
@@ -105,6 +139,7 @@ export class CatalogStore {
         created,
         priceInserted: price.inserted,
         priceObservationId: price.id,
+        priceInsertReason: price.reason,
         sightingId: sighting.id,
         sightingInserted: sighting.inserted,
         variantsUpserted,
@@ -180,7 +215,32 @@ export class CatalogStore {
     return { id: row.id, inserted: existing == null };
   }
 
-  private upsertProduct(store: StoreId, input: ProductInput, now: string): { id: number; created: boolean } {
+  /** Read products.source_hash for an existing (store, external_id) pair, or
+   * null when no row exists. Used to decide whether the upcoming SNAPSHOT is a
+   * content change vs. a pure re-run. Read BEFORE the upsert so the answer
+   * reflects the previous state, not the freshly overwritten value. */
+  private productSourceHashFor(store: StoreId, externalId: string): string | null {
+    const row = this.db
+      .query<{ source_hash: string | null }, [StoreId, string]>(
+        "SELECT source_hash FROM products WHERE store_id=? AND external_id=?",
+      )
+      .get(store, externalId);
+    return row?.source_hash ?? null;
+  }
+
+  private upsertProduct(
+    store: StoreId,
+    input: ProductInput,
+    now: string,
+    canonicalContentIdentityHash?: string,
+  ): { id: number; created: boolean } {
+    // Per FR-012: the products.source_hash column now holds the canonical
+    // content identity from `computeContentIdentityHashV1` (computed at the
+    // call site — see `productSnapshot`). Legacy callers that did not pass
+    // a canonical hash fall back to `identityHash(store, externalId)` so the
+    // column is never NULL going forward.
+    const sourceHash =
+      canonicalContentIdentityHash ?? identityHash(store, input.externalId);
     const existing = this.db
       .query<ProductRow, SQLQueryBindings[]>("SELECT * FROM products WHERE store_id = ? AND external_id = ?")
       .get(store, input.externalId);
@@ -200,7 +260,7 @@ export class CatalogStore {
           input.sellerName ?? null,
           input.sponsored ? 1 : 0,
           JSON.stringify(input.attributes ?? {}),
-          input.sourceHash ?? null,
+          sourceHash,
           now,
           existing.id,
         );
@@ -225,7 +285,7 @@ export class CatalogStore {
         input.sellerName ?? null,
         input.sponsored ? 1 : 0,
         JSON.stringify(input.attributes ?? {}),
-        input.sourceHash ?? null,
+        sourceHash,
         now,
         now,
       );
@@ -261,24 +321,60 @@ export class CatalogStore {
       .run(productId, categoryId);
   }
 
+  /** Optional hash context threaded down from `productSnapshot` so the price
+   * write can both (a) populate `price_observations.source_hash` per FR-006
+   * and (b) compute the FR-011 `priceInsertReason` discriminator. */
   private maybeInsertPrice(
     productId: number,
     input: ProductInput,
     now: string,
-  ): { id: number; inserted: boolean } {
+    options: {
+      prevProductSourceHash: string | null;
+      canonicalContentIdentityHash: string;
+      priceFingerprintHash?: string;
+    },
+  ): { id: number; inserted: boolean; reason: PriceInsertReason } {
     const latest = this.db
       .query<PriceRow, SQLQueryBindings[]>(
         "SELECT * FROM price_observations WHERE product_id=? ORDER BY observed_at DESC, id DESC LIMIT 1",
       )
       .get(productId);
-    if (samePrice(latest ?? undefined, input.price) && latest) {
-      return { id: latest.id, inserted: false };
+    // Decide the FR-011 reason FIRST so the API contract reports it for
+    // "noop" re-runs too. Priority order per the §3 matrix in
+    // `.plans/scrapito-universal-identity-api/flow-diagrams.md`:
+    //   1. first_observation — no prior row exists
+    //   2. content_changed — content identity differs from prev (insert
+    //      regardless of price, because "structure changed" is a valid
+    //      change-log reason by itself)
+    //   3. price_changed   — content identity matches prev, price vector
+    //      differs from latest observation
+    //   4. noop            — identical content AND identical price vector
+    let reason: PriceInsertReason;
+    if (!latest) {
+      reason = "first_observation";
+    } else if (options.prevProductSourceHash !== options.canonicalContentIdentityHash) {
+      reason = "content_changed";
+    } else if (!samePrice(latest, input.price)) {
+      reason = "price_changed";
+    } else {
+      reason = "noop";
     }
+    if (reason === "noop") {
+      return { id: latest!.id, inserted: false, reason };
+    }
+    // Bind the canonical contentIdentityHashV1 onto the INSERT (FR-006). If
+    // the caller somehow provided a price fingerprint but not the canonical
+    // hash, prefer the latter; otherwise fall back to identityHash so legacy
+    // callers (who never compute either) keep producing valid rows.
+    const sourceHash =
+      options.canonicalContentIdentityHash ??
+      options.priceFingerprintHash ??
+      identityHash(input.store, input.externalId);
     const inserted = this.db
       .query<IdRow, SQLQueryBindings[]>(
         `INSERT INTO price_observations
-           (product_id, observed_at, regular_cents, offer_cents, card_cents, currency, seller_id, in_stock, raw_json)
-         VALUES (?,?,?,?,?,?,?,?,?)
+           (product_id, observed_at, regular_cents, offer_cents, card_cents, currency, seller_id, in_stock, raw_json, source_hash)
+         VALUES (?,?,?,?,?,?,?,?,?,?)
          RETURNING id`,
       )
       .get(
@@ -291,9 +387,10 @@ export class CatalogStore {
         input.price.sellerId ?? null,
         input.price.inStock ? 1 : 0,
         input.price.raw !== undefined ? JSON.stringify(input.price.raw) : null,
+        sourceHash,
       );
     if (!inserted) throw new Error("failed to persist price observation");
-    return { id: inserted.id, inserted: true };
+    return { id: inserted.id, inserted: true, reason };
   }
 
   /** Upsert every valid variant seen this snapshot; when `variantsObserved` is

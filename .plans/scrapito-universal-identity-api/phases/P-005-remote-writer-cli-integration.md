@@ -1,7 +1,7 @@
 ---
 id: P-005
 title: scrap-ingest remote-writer flag + SDK reference example
-status: pending
+status: completed
 phase_type: integration
 entry_criteria: "P-003 completed (apps/writer operational); P-004 completed (admin RPC operational); existing CLI commands scrap-ingest run and target run still pass bun run test"
 exit_criteria: "apps/ingest/src/cli/index.ts accepts --remote-writer url and --writer-token-env NAME defaulting to WRITER_TOKEN; with flag no local SQLite is opened and the same openIngestWriter is bypassed in favor of HTTP POST; apps/ingest/src/services.ts introduces a RemoteWriterClient that mirrors the local openIngestWriter lease lifecycle; apps/writer/examples/sdk-template.ts is a runnable TS file that mints via admin RPC computes the hash and pushes via the HTTP writer; new integration test runs end-to-end CLI invocation with --remote-writer pushing to a local apps/writer instance and producing the same JSON result shape as local mode"

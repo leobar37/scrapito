@@ -27,9 +27,17 @@ import {
 } from "@scrapito/contracts";
 import { openCatalogReader } from "@scrapito/catalog/read";
 import { WriterLease, migrationsPending, openWriterDatabase, runMigrations } from "@scrapito/catalog/write";
-import { loadConfig } from "../config.ts";
-import { buildIngestRunner, openIngestWriter, type OpenIngestWriterResult } from "../app/services.ts";
+import { loadConfig, type IngestConfig } from "../config.ts";
+import {
+  buildIngestRunner,
+  buildRemoteIngestRunner,
+  openIngestWriter,
+  openRemoteIngestWriter,
+  RemoteWriterError,
+  type OpenIngestWriterResult,
+} from "../app/services.ts";
 import { getScraper, listScrapers } from "../scrapers/registry.ts";
+import type { Scraper } from "../scrapers/define-scraper.ts";
 import { runScraperCanary } from "../scrapers/canary.ts";
 import {
   getDiscovery,
@@ -77,6 +85,251 @@ function jsonErrorAndExit(json: boolean, code: string, message: string, details?
     console.error(`${code}: ${message}`);
   }
   process.exit(1);
+}
+
+// ---- remote writer mode (FR-014 / P-005) ----
+// `--remote-writer <url>` bypasses the local SQLite writer entirely: products
+// are buffered by a RemoteWriterClient and pushed sequentially as one
+// POST /v1/snapshots each. openIngestWriter / WriterLease are never touched,
+// so no local database file is opened. The token never appears on the command
+// line (it would leak through process listings) — it is read from the env var
+// named by --writer-token-env (default WRITER_TOKEN).
+
+function remoteTokenOrExit(tokenEnvName: string, json: boolean): string {
+  const token = process.env[tokenEnvName];
+  if (!token) {
+    jsonErrorAndExit(
+      json,
+      "WRITER_TOKEN_MISSING",
+      `--remote-writer requires a bearer token in the ${tokenEnvName} environment variable`,
+    );
+  }
+  return token;
+}
+
+/** Reconcile the scrape outcome with the server-side flush result. A failed
+ * scrape stays failed; flush failures downgrade completed→partial (or failed
+ * when nothing was accepted). */
+function mergeRemoteStatus(
+  outcomeStatus: "completed" | "partial" | "failed",
+  flush: { saved: number; failed: { code: string; message: string }[] },
+): "completed" | "partial" | "failed" {
+  if (flush.failed.length === 0 || outcomeStatus === "failed") return outcomeStatus;
+  return flush.saved === 0 ? "failed" : "partial";
+}
+
+/** `run <scraperId> --remote-writer <url>`: scrape locally, write remotely.
+ * Emits the same IngestionRunResult JSON shape as local mode. */
+async function runViaRemoteWriter(
+  scraper: Scraper,
+  params: { category?: string; search?: string },
+  opts: Record<string, unknown>,
+  config: IngestConfig,
+  json: boolean,
+): Promise<void> {
+  const token = remoteTokenOrExit((opts.writerTokenEnv as string | undefined) ?? "WRITER_TOKEN", json);
+  const runHint = `cli-${scraper.id}-${Date.now()}`;
+  const remote = openRemoteIngestWriter(config, {
+    baseUrl: String(opts.remoteWriter),
+    token,
+    store: scraper.store,
+    scraperId: scraper.id,
+    runId: runHint,
+    invocationId: runHint,
+  });
+  try {
+    await remote.client.acquire();
+    await remote.client.heartbeat();
+  } catch (err) {
+    if (err instanceof RemoteWriterError) jsonErrorAndExit(json, err.code, err.message, err.details);
+    throw err;
+  }
+  if (opts.images !== false) {
+    remote.logger.warn("remote writer mode: image download skipped (no local catalog database)");
+  }
+  try {
+    const { runner } = buildRemoteIngestRunner(config, remote.client, remote.runs, remote.logger);
+    const outcome = await runner.run(scraper, params, {
+      maxRequests: (opts.maxRequests as number | undefined) ?? scraper.defaults.maxRequests,
+      maxDurationMs: (opts.maxDuration as number | undefined) ?? scraper.defaults.maxDurationMs,
+      downloadImages: opts.images !== false,
+      target:
+        typeof params.category === "string"
+          ? { kind: "category", externalId: params.category }
+          : params.search == null
+            ? { kind: "homepage" }
+            : undefined,
+    });
+    const flush = await remote.client.flush();
+    const status = mergeRemoteStatus(outcome.status as "completed" | "partial" | "failed", flush);
+    const firstFailure = flush.failed[0];
+    const productsRejected = outcome.productsRejected + flush.failed.length;
+    let runId = outcome.runId;
+    try {
+      const finish = await remote.client.release({
+        productsSaved: flush.saved,
+        productsRejected,
+        requestsMade: outcome.requestsMade,
+      });
+      runId = finish.runRowId;
+    } catch (err) {
+      remote.logger.warn("runs/finish failed; the server-side run row may stay 'running'", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    const result: IngestionRunResult = {
+      runId,
+      scraperId: scraper.id,
+      storeId: scraper.store,
+      status,
+      startedAt: outcome.startedAt,
+      finishedAt: outcome.finishedAt,
+      productsSaved: flush.saved,
+      productsRejected,
+      imagesDownloaded: 0,
+      requestsMade: outcome.requestsMade,
+      error:
+        status === "failed" && firstFailure
+          ? `${firstFailure.code}: ${firstFailure.message}`
+          : (outcome.error ?? null),
+    };
+    if (json) console.log(JSON.stringify(result));
+    else console.log(JSON.stringify(result, null, 2));
+    process.exitCode = status === "failed" ? 1 : 0;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    jsonErrorAndExit(json, err instanceof ScrapError ? err.code : "INTERNAL", message);
+  }
+}
+
+/** `target run --remote-writer <url>`: identical InvocationResult contract as
+ * local mode; the write path is the remote writer host. */
+async function runTargetViaRemoteWriter(
+  invocation: InvocationContext,
+  adapted: AdaptedTargetInvocation,
+  opts: Record<string, unknown>,
+  config: IngestConfig,
+  zeroUsage: InvocationResult["usage"],
+): Promise<void> {
+  const startedMs = Date.now();
+  const token = remoteTokenOrExit((opts.writerTokenEnv as string | undefined) ?? "WRITER_TOKEN", true);
+  let writerStartedMs = startedMs;
+  try {
+    const remote = openRemoteIngestWriter(config, {
+      baseUrl: String(opts.remoteWriter),
+      token,
+      store: adapted.site.site,
+      scraperId: adapted.scraperId,
+      runId: invocation.invocationId,
+      invocationId: invocation.invocationId,
+    });
+    await remote.client.acquire();
+    await remote.client.heartbeat();
+    const scraper = getScraper(adapted.scraperId);
+    if (!scraper) throw new ScrapError("INVALID_SITE_DEFINITION", `unknown registered scraper: ${adapted.scraperId}`);
+    const { runner } = buildRemoteIngestRunner(config, remote.client, remote.runs, remote.logger);
+    writerStartedMs = Date.now();
+    const outcome = await runner.run(scraper, adapted.params, adapted.runOptions);
+    const flush = await remote.client.flush();
+    const status = mergeRemoteStatus(outcome.status as "completed" | "partial" | "failed", flush);
+    const firstFailure = flush.failed[0];
+    const productsRejected = outcome.productsRejected + flush.failed.length;
+    let runId = outcome.runId;
+    try {
+      const finish = await remote.client.release({
+        productsSaved: flush.saved,
+        productsRejected,
+        requestsMade: outcome.requestsMade,
+      });
+      runId = finish.runRowId;
+    } catch (err) {
+      remote.logger.warn("runs/finish failed; the server-side run row may stay 'running'", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    const finishedMs = Date.now();
+    const result = InvocationResultSchema.parse({
+      schemaVersion: 1,
+      invocationId: invocation.invocationId,
+      status,
+      site: invocation.site,
+      strategy: invocation.strategy,
+      capability: invocation.intent,
+      run: {
+        runId,
+        scraperId: scraper.id,
+        status,
+        startedAt: outcome.startedAt,
+        finishedAt: outcome.finishedAt,
+      },
+      coverage:
+        outcome.coverageId == null
+          ? null
+          : {
+              coverageId: outcome.coverageId,
+              status: outcome.coverageStatus,
+              authoritative: outcome.coverageAuthoritative,
+              boundary: outcome.coverageBoundary,
+              requests: outcome.requestsMade,
+              productsSeen: outcome.productsSeen,
+              duplicatesSeen: outcome.duplicatesSeen,
+              productsRejected: outcome.productsRejected,
+              stopReason: outcome.coverageStopReason,
+            },
+      artifacts: [],
+      usage: {
+        requests: outcome.requestsMade,
+        durationMs: Math.max(0, finishedMs - startedMs),
+        writerDurationMs: outcome.writerDurationMs + flush.writerDurationMs,
+        productsSaved: flush.saved,
+        productsSeen: outcome.productsSeen,
+        productsRejected,
+        duplicatesSeen: outcome.duplicatesSeen,
+        imagesDownloaded: 0,
+        llm: null,
+      },
+      // InvocationResultSchema forbids an error on partial results; flush
+      // rejections are already visible in usage.productsRejected.
+      error:
+        status === "failed"
+          ? {
+              code: firstFailure?.code ?? "SCRAPE_FAILED",
+              message: firstFailure?.message ?? outcome.error ?? "scrape failed without a diagnostic",
+            }
+          : null,
+    });
+    console.log(JSON.stringify(result));
+    process.exitCode = status === "failed" ? 1 : 0;
+  } catch (err) {
+    const finishedMs = Date.now();
+    const result = InvocationResultSchema.parse({
+      schemaVersion: 1,
+      invocationId: invocation.invocationId,
+      status: "failed",
+      site: invocation.site,
+      strategy: invocation.strategy,
+      capability: invocation.intent,
+      run: null,
+      coverage: null,
+      artifacts: [],
+      usage: {
+        ...zeroUsage,
+        durationMs: Math.max(0, finishedMs - startedMs),
+        writerDurationMs: Math.max(0, finishedMs - writerStartedMs),
+      },
+      error: {
+        code:
+          err instanceof RemoteWriterError
+            ? err.code
+            : err instanceof ScrapError
+              ? err.code
+              : "INTERNAL",
+        message: err instanceof Error ? err.message : String(err),
+      },
+    });
+    console.log(JSON.stringify(result));
+    process.exitCode = 1;
+  }
 }
 
 const program = new Command();
@@ -417,7 +670,9 @@ target.command("matrix").description("print the closed site/strategy/capability 
 target
   .command("run [file]")
   .description("run one typed InvocationContext from a JSON file or stdin (-); emits one InvocationResult line")
-  .action(async (file: string | undefined) => {
+  .option("--remote-writer <url>", "push snapshots to a remote apps/writer over HTTP instead of local SQLite")
+  .option("--writer-token-env <name>", "env var holding the writer bearer token", "WRITER_TOKEN")
+  .action(async (file: string | undefined, opts: Record<string, unknown>) => {
     let raw: unknown;
     try {
       const text = file && file !== "-" ? readFileSync(file, "utf8") : await Bun.stdin.text();
@@ -467,6 +722,11 @@ target
       });
       console.log(JSON.stringify(result));
       process.exitCode = 1;
+      return;
+    }
+
+    if (typeof opts.remoteWriter === "string") {
+      await runTargetViaRemoteWriter(invocation, adapted, opts, loadConfig(), zeroUsage);
       return;
     }
 
@@ -578,6 +838,8 @@ program
   .option("--detail", "follow each product's detail page for full gallery, variants, and description")
   .option("--home", "scrape the storefront homepage once and snapshot its list payload")
   .option("--json", "emit exactly one JSON result line on stdout; logs go to stderr")
+  .option("--remote-writer <url>", "push snapshots to a remote apps/writer over HTTP instead of local SQLite")
+  .option("--writer-token-env <name>", "env var holding the writer bearer token", "WRITER_TOKEN")
   .action(async (scraperId: string, opts: Record<string, unknown>) => {
     const json = Boolean(opts.json);
     const scraper = getScraper(scraperId);
@@ -599,6 +861,11 @@ program
     const config = loadConfig();
     if (!config.userAgent) {
       jsonErrorAndExit(json, "POLICY_DENIED", "SCRAP_USER_AGENT must be set to run scrapers");
+    }
+
+    if (typeof opts.remoteWriter === "string") {
+      await runViaRemoteWriter(scraper, params, opts, config, json);
+      return;
     }
 
     let opened: ReturnType<typeof openIngestWriter>;

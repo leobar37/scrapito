@@ -1,7 +1,7 @@
 ---
 id: P-004
 title: Bearer token admin RPC + scoped capability matrix
-status: pending
+status: completed
 phase_type: implementation
 entry_criteria: "P-003 completed; apps/writer's POST /v1/admin/tokens route resolves to a stub that returns 501; migration pattern from previous migrations confirmed; latest migration is 0011 (added by P-002)"
 exit_criteria: "migration 0012_writer_tokens.sql creates writer_tokens table with id label sha256 sha256_prefix(8) store_ids_json capabilities_json expires_at created_at last_used_at; apps/writer/src/routes/admin.ts implements POST /v1/admin/tokens and DELETE /v1/admin/tokens/:id; apps/writer/src/auth.ts reads SHA-256 of bearer token from header and locates the row via sha256_prefix index then constant-time compares the full hash; app-level middleware enforces storeIds capability check (product.store must be in token.storeIds or token.storeIds empty); app-level middleware enforces capabilities check (route must be in token.capabilities); tests/integration/admin-rpc.test.ts covers happy-path mint cross-store rejection expired token revoked token missing capability"

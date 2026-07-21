@@ -27,6 +27,125 @@ It is a Bun workspace monorepo:
 - For real scraping only: a Chromium-class browser via `agent-browser`
   (`bun run browser:install`) and an honest `SCRAP_USER_AGENT`.
 
+## For LLMs and autonomous agents
+
+If you are an autonomous agent invoking **scrapito** — an LLM tool caller, a
+Hermes / Codex / OpenCode session, a cron job, or a scripted automation —
+this section is your entry point. Everything below it is the API surface once
+pre-flight passes.
+
+### Pre-flight — verify the environment
+
+Stop on the first failure:
+
+```bash
+bun --version                     # must be ≥ 1.1
+bun install                       # workspace deps
+bun run db:migrate                # idempotent: applies pending migrations to ./data/scrap.sqlite
+bun run dev:api &                 # API on 127.0.0.1:3000
+sleep 1
+curl -fsS http://127.0.0.1:3000/health   # must print {"data":{"status":"ok"}}
+```
+
+For ingestion (live scraping) add these before any `run` / `discover`:
+
+```bash
+bun run browser:install           # one-time: agent-browser (Chromium)
+bun run browser:doctor            # must exit 0 — does not lay down the writer lease
+export SCRAP_USER_AGENT="YourBot/1.0 (+https://you.example/bot-info)"
+#                                 ^ required, must be honest
+```
+
+If `browser:doctor` fails, retry after fixing the browser path **or** fall
+back to the VTEX-based stores (`promart-pe`, `oechsle-pe`) which need no
+browser. Never retry live scraping with an impersonated UA — that path
+burns your IP and pollutes the catalogue for every other consumer.
+
+### READ path — query the catalogue
+
+Four equivalent ways, all sharing the same Zod codecs in
+`@scrapito/contracts`:
+
+```bash
+# HTTP API — no auth, GET only
+curl 'http://127.0.0.1:3000/offers?quality=verified_discount&sort=discount_desc&limit=20'
+curl  http://127.0.0.1:3000/offers/123/history         # price / offer history
+curl  http://127.0.0.1:3000/coverages/17/offers?limit=50   # evidence-bound handoff
+curl  http://127.0.0.1:3000/freshness                  # per-store data age
+
+# CLI — validates locally then calls the API (the API must be up)
+bun run ingest -- offers query    --query laptop --sort discount_desc --json
+bun run ingest -- offers handoff 17 --limit 50 --json
+
+# Reader (no server) — recommended for cron / scripted jobs; full snippet
+# is in "Querying offers → Script" further down
+```
+
+Response envelope: `{ data, nextCursor?, facets? }`. Errors:
+`{ error: { code, message, details? } }`. `nextCursor` is opaque — pass it
+back verbatim, do not parse, reorder, or decode it.
+
+### WRITE path — only via `scrap-ingest` (and never concurrently)
+
+Catalogue writes flow through **exactly one** entry point: the CLI, holding
+the `writer_leases` row `catalog-ingest` (60s TTL, ~10s heartbeat). A second
+concurrent `run` / `discover` / `target run` exits **immediately** with
+`WRITER_LOCKED`; that is correct behaviour, do not bypass it.
+
+```bash
+# Single synchronous pass per invocation — one writer at a time, then exit
+bun run ingest -- run ripley-pe    --category tecnologia --pages 1-3 --json
+bun run ingest -- run falabella-pe --search juguetes    --max-requests 40 --json
+bun run ingest -- run oechsle-pe   --category tecnologia/televisores --json   # VTEX, no browser
+
+# Caller-defined single-target Invocation: file or stdin
+echo '{"site":"oechsle-pe","intent":"acquire","target":{"kind":"category","externalId":"tecnologia/televisores"},"constraints":{"pages":{"from":1,"to":2}}}' \
+  | bun run ingest -- target run - --json
+```
+
+When you need **immutable, evidence-bound offers** (name / brand / canonical
+URL / price observation frozen from one sighting), run a typed `target`,
+read the `coverageId` out of the `InvocationResult`, then read
+`GET /coverages/<coverageId>/offers`. That returns the schema-validated
+`CoverageOfferHandoff` whose cursor is coverage-bound — a later run can
+never retroactively poison an older coverage. Migration
+`0009_product_sighting_identity_snapshot.sql` is additive — run
+`bun run db:migrate` first; legacy sightings fail closed as
+`COVERAGE_HANDOFF_UNAVAILABLE`.
+
+### Hard rules — do not break these
+
+1. **Single writer.** Nothing besides `scrap-ingest run | discover | target
+   run` opens `@scrapito/catalog/write`. `apps/api` opens
+   `@scrapito/catalog/read` only. If your plan mutates outside the CLI, it
+   is wrong — surface it instead of working around it.
+2. **Bun only, no Node.** This is a Bun workspace. Do not invoke `node`,
+   `npm`, or `npx`.
+3. **Integer cents in PEN.** Never float-divide. `effectiveCents` is the
+   lower of `(offerCents ?? regularCents)` and `cardCents` (ties prefer
+   public). `verified_discount` requires a positive `regularCents`
+   strictly above `effectiveCents`. `minDiscountBps`: `2000` = 20%.
+4. **Honest user agent.** `SCRAP_USER_AGENT` is required on `run` /
+   `discover` and must identify a real bot. Impersonating a browser UA
+   gets you throttled fast and burns the catalogue.
+5. **Respect the lease.** Never fire two write-pass commands concurrently —
+   wait on `WRITER_LOCKED`, then retry once the previous run's run row
+   shows `status: completed | failed`.
+6. **Public reads are opt-in.** `SCRAP_PUBLIC_READS=false` by default.
+   Binding the API outside `127.0.0.1` requires it to be exactly `"true"`.
+7. **CORS is exact-origin.** `WEB_ORIGIN` is a comma-separated allow-list of
+   exact origins (`scheme://host:port`, no trailing slash, no wildcards),
+   GET/HEAD/OPTIONS only. Anything else → the API rejects the request.
+8. **Cursor is opaque.** Offer cursors are SHA-256 over the query shape —
+   pass back the exact string, do not decode or reorder.
+9. **Did pre-flight actually pass?** If you skipped it and the catalogue is
+   empty, every `coverage` will be `null` and `/coverages/<id>/offers` will
+   404. Don't paper over that with retries — fix the environment first.
+
+For code-level internals (architecture, module boundaries, contribution
+rubric) read [`AGENTS.md`](./AGENTS.md).
+
+</input>
 ---
 
 ## Quickstart
@@ -358,6 +477,27 @@ bun run test                 # unit tests (all packages) + tests/integration
 bun run test:integration     # cross-app pipeline + security/boundary tests
 bun run test:live            # opt-in: AGENT_BROWSER_LIVE=1 + SCRAP_USER_AGENT (never CI)
 bun run build:web            # apps/web client + SSR bundle
+```
+
+## Remote writer
+
+Remote SDKs can push catalog deltas over HTTP without opening the local SQLite file. The writer is a Hono app (`apps/writer`) that fans in to the same single-writer lease.
+
+- API spec: [`.plans/scrapito-universal-identity-api/api-spec.md`](.plans/scrapito-universal-identity-api/api-spec.md)
+- Flow diagrams: [`.plans/scrapito-universal-identity-api/flow-diagrams.md`](.plans/scrapito-universal-identity-api/flow-diagrams.md)
+- SDK example: [`apps/writer/examples/sdk-template.ts`](apps/writer/examples/sdk-template.ts)
+
+Example (mint → use → revoke):
+
+```bash
+curl -sS -X POST http://127.0.0.1:3031/v1/admin/tokens \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"label":"laptop","storeIds":["ripley-pe"],"capabilities":["snapshots.write"]}'
+curl -sS -X POST http://127.0.0.1:3031/v1/snapshots \
+  -H "Authorization: Bearer <token>" -H 'content-type: application/json' \
+  -d '{"store":"ripley-pe","runId":"inv-001","product":{...}}'
+curl -sS -X DELETE http://127.0.0.1:3031/v1/admin/tokens/1 \
+  -H "X-Admin-Token: $ADMIN_TOKEN"
 ```
 
 ## Troubleshooting

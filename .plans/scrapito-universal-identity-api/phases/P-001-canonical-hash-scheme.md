@@ -1,7 +1,7 @@
 ---
 id: P-001
 title: Canonical hash scheme + Zod shape
-status: pending
+status: completed
 phase_type: design
 entry_criteria: ".plans/scrapito-universal-identity-api/context.md and requirements.md exist; no identityHash or contentIdentityHashV1 exports yet in packages/contracts"
 exit_criteria: "packages/contracts/src/identity.ts exports identityHash and IDENTITY_HASH_VERSION; content-hash.ts exports computeContentIdentityHashV1 and CONTENT_IDENTITY_HASH_VERSION; price-fingerprint.ts exports computePriceFingerprintHashV1 and PRICE_FINGERPRINT_VERSION; strip-tracking.ts exports stripTrackingUrl with closed list; ProductInputSchema extended with contentIdentityHash and priceFingerprintHash as sha256-prefixed optional strings; tests under bun test packages/contracts pass"

@@ -1,7 +1,7 @@
 ---
 id: P-002
 title: Enrich price_observations.source_hash and maybeInsertPrice
-status: pending
+status: completed
 phase_type: implementation
 entry_criteria: "P-001 completed; identityHash, computeContentIdentityHashV1, computePriceFingerprintHashV1, stripTrackingUrl all exported from @scrapito/contracts; existing catalog tests are green under bun test packages/catalog"
 exit_criteria: "packages/catalog/src/migrations/0011_price_observation_source_hash.sql created and adds source_hash TEXT (nullable) on price_observations; catalog-store.ts maybeInsertPrice binds the new contentIdentityHash onto the INSERT statement; maybeInsertPrice returns a priceInsertReason discriminator (noop|price_changed|content_changed|first_observation); SnapshotResult schema extended with priceInsertReason as enum; existing tests adjusted so any direct use of productSnapshot passes contentIdentityHash through (default to identityHash fallback for legacy callers); new tests for re-run identical yield 0 new rows + priceInsertReason='noop'; rename produces priceInsertReason='content_changed' with one new row; price change produces priceInsertReason='price_changed' with one new row"

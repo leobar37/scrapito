@@ -421,7 +421,7 @@ describe("workspace module graph boundaries", () => {
 
   test("workspace index discovers every expected package", () => {
     expect([...index.keys()].sort()).toEqual(
-      ["@scrapito/agent", "@scrapito/api", "@scrapito/catalog", "@scrapito/contracts", "@scrapito/ingest", "@scrapito/web"].sort(),
+      ["@scrapito/agent", "@scrapito/api", "@scrapito/catalog", "@scrapito/contracts", "@scrapito/ingest", "@scrapito/web", "scrapito-writer"].sort(),
     );
   });
 
@@ -442,6 +442,7 @@ describe("workspace module graph boundaries", () => {
     expect(graph.files.size).toBeGreaterThan(1);
     for (const f of graph.files) {
       expect(f).not.toContain(`${sep}apps${sep}ingest${sep}`);
+      expect(f).not.toContain(`${sep}apps${sep}writer${sep}`);
       expect(f).not.toContain(`${sep}catalog${sep}src${sep}write${sep}`);
       expect(f).not.toContain(`${sep}discovery${sep}`);
       expect(f).not.toContain(`${sep}apps${sep}agent${sep}`);
@@ -479,6 +480,7 @@ describe("workspace module graph boundaries", () => {
     const graph = collectModuleGraph(entry, index);
     for (const f of graph.files) {
       expect(f).not.toContain(`${sep}apps${sep}ingest${sep}`);
+      expect(f).not.toContain(`${sep}apps${sep}writer${sep}`);
       expect(f).not.toContain(`${sep}packages${sep}catalog${sep}`);
     }
     for (const spec of graph.specifiers) {
