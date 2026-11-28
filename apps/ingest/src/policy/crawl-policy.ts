@@ -4,11 +4,7 @@
  * honest user-agent, scheduling/pacing, retries with Retry-After, per-host
  * circuit breaking, and conditional-request / freshness caching.
  */
-import {
-  ChallengeDetectedError,
-  CircuitOpenError,
-  PolicyError,
-} from "@scrapito/contracts";
+import { ChallengeDetectedError, CircuitOpenError, PolicyError } from "@scrapito/contracts";
 import { nullLogger, type Logger } from "../util/logger.ts";
 import {
   FORBIDDEN_HOSTS,
@@ -43,6 +39,10 @@ export interface FetchOptions {
   budget?: RequestBudget;
   /** Freshness floor override in ms (defaults: 24h doc, 7d image). */
   freshnessMs?: number;
+  /** Ignore a fresh cache hit and fetch again. Cache entries keep only the body
+   * hash, so a hit answers with `body: ""`; callers that must read the bytes now
+   * (e.g. resolving a build id from a page another run just cached) opt out. */
+  bypassCache?: boolean;
 }
 
 export interface PolicyResponse {
@@ -112,9 +112,16 @@ const CHALLENGE_MARKERS = [
   "unusual traffic",
 ];
 
-function isChallenge(status: number, body: string): boolean {
+/**
+ * Challenge detector shared by the HTTP fetch path and live browser pings:
+ * same markers over the first 4000 body chars so both classify identically.
+ */
+export function isChallengeBody(status: number, body: string): boolean {
   const lower = body.slice(0, 4000).toLowerCase();
-  return CHALLENGE_MARKERS.some((m) => lower.includes(m)) || status === 429 && lower.includes("captcha");
+  return (
+    CHALLENGE_MARKERS.some((m) => lower.includes(m)) ||
+    (status === 429 && lower.includes("captcha"))
+  );
 }
 
 function honestUserAgent(ua: string): boolean {
@@ -160,8 +167,7 @@ export class CrawlPolicy {
     this.cache = options.cache ?? new MemoryHttpCache();
     this.random = options.random ?? Math.random;
     this.circuit = options.circuit ?? new CircuitBreaker(this.clock);
-    this.scheduler =
-      options.scheduler ?? new Scheduler({ clock: this.clock, random: this.random });
+    this.scheduler = options.scheduler ?? new Scheduler({ clock: this.clock, random: this.random });
     this.robots = new RobotsCache(
       options.robotsFetch ?? defaultRobotsFetch(this.httpFetch),
       this.clock,
@@ -178,7 +184,10 @@ export class CrawlPolicy {
    * Download an image under full policy control: allowlist/robots/circuit checks,
    * scheduling, redirect validation, `image/*` MIME enforcement, and a 10 MiB cap.
    */
-  async fetchImage(rawUrl: string, options: { budget?: RequestBudget } = {}): Promise<PolicyImageResponse> {
+  async fetchImage(
+    rawUrl: string,
+    options: { budget?: RequestBudget } = {},
+  ): Promise<PolicyImageResponse> {
     const u = await this.assertAllowed(rawUrl);
     const host = u.hostname;
     const startUrl = u.toString();
@@ -211,7 +220,6 @@ export class CrawlPolicy {
         if (!response) throw new PolicyError("no image response", { url });
         const mime = (response.headers["content-type"] ?? "").split(";")[0]?.trim() ?? "";
 
-
         if (RETRYABLE.has(response.status)) {
           const retryAfter = this.parseRetryAfter(response.headers["retry-after"]);
           if (retryAfter !== undefined) this.scheduler.penalize(host, retryAfter);
@@ -229,9 +237,11 @@ export class CrawlPolicy {
 
         if (response.status < 200 || response.status >= 300) {
           this.circuit.recordFailure(host);
-          throw new PolicyError(`image status ${response.status}`, { url, status: response.status });
+          throw new PolicyError(`image status ${response.status}`, {
+            url,
+            status: response.status,
+          });
         }
-
 
         if (!mime.startsWith("image/")) {
           this.circuit.recordFailure(host);
@@ -242,8 +252,19 @@ export class CrawlPolicy {
           throw new PolicyError("image exceeds 10 MiB", { url, size: response.bytes.byteLength });
         }
         this.circuit.recordSuccess(host);
-        const digest = await crypto.subtle.digest("SHA-256", response.bytes);
-        const sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        // SubtleCrypto.digest takes a view over a plain ArrayBuffer; the fetched bytes are never
+        // backed by a shared buffer, so this re-view of the same memory hashes identical content.
+        const digest = await crypto.subtle.digest(
+          "SHA-256",
+          new Uint8Array(
+            response.bytes.buffer as ArrayBuffer,
+            response.bytes.byteOffset,
+            response.bytes.byteLength,
+          ),
+        );
+        const sha256 = [...new Uint8Array(digest)]
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
         return {
           url,
           status: response.status,
@@ -323,9 +344,10 @@ export class CrawlPolicy {
       });
     }
 
-    // Freshness floor: skip refetch entirely when still fresh.
+    // Freshness floor: skip refetch entirely when still fresh. Callers that need
+    // the body opt out with `bypassCache` — a hit carries no body, only its hash.
     const cached = this.cache.get(canonical);
-    if (cached && this.clock.now() < cached.freshUntil) {
+    if (!options.bypassCache && cached && this.clock.now() < cached.freshUntil) {
       return {
         url: canonical,
         finalUrl: canonical,
@@ -378,14 +400,13 @@ export class CrawlPolicy {
         throw lastError;
       }
 
-      if (isChallenge(response.status, response.body)) {
+      if (isChallengeBody(response.status, response.body)) {
         this.circuit.tripImmediately(host);
         throw new ChallengeDetectedError("challenge/CAPTCHA detected", {
           host,
           status: response.status,
         });
       }
-
 
       if (response.status === 304 && cached) {
         const freshUntil = this.freshUntil(cls, response.headers, options.freshnessMs);
@@ -514,8 +535,10 @@ export async function sha256Hex(input: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Adapt an HttpFetch into the RobotsFetch shape used by RobotsCache. */
-function defaultRobotsFetch(httpFetch: HttpFetch): RobotsFetch {
+/** Adapt an HttpFetch to the robots surface (robots requests are always GET).
+ * Exported so callers that route the content path through another transport can
+ * keep robots.txt on the direct client. */
+export function defaultRobotsFetch(httpFetch: HttpFetch): RobotsFetch {
   return async (url, init) => {
     const res = await httpFetch(url, { method: "GET", headers: init.headers, redirect: "manual" });
     return { status: res.status, body: res.body, location: res.headers["location"] };
@@ -531,7 +554,9 @@ function parseUrlOrThrow(rawUrl: string) {
   }
 }
 
-function headersToRecord(headers: { forEach(cb: (value: string, key: string) => void): void }): Record<string, string> {
+function headersToRecord(headers: {
+  forEach(cb: (value: string, key: string) => void): void;
+}): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
     out[key.toLowerCase()] = value;

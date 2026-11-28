@@ -9,7 +9,15 @@ import type { ProductInput } from "@scrapito/contracts";
 import { extractNextData, findJsonLdByType } from "../../util/html-extract.ts";
 import { canonicalizeRipleyImage } from "../image-url.ts";
 import { toCents } from "../money.ts";
-import { asArray, asBoolean, asRecord, asString, dig, plainText, specPairs } from "../parse-helpers.ts";
+import {
+  asArray,
+  asBoolean,
+  asRecord,
+  asString,
+  dig,
+  plainText,
+  specPairs,
+} from "../parse-helpers.ts";
 
 const STORE = "ripley-pe" as const;
 const BASE = "https://simple.ripley.com.pe";
@@ -118,26 +126,53 @@ function normalizeRipleyListItem(raw: unknown): ProductInput | null {
   };
 }
 
-/** Normalize a Ripley listing page from its HTML (via __NEXT_DATA__). */
-export function normalizeRipleyList(html: string): {
+export interface RipleyListResult {
   products: ProductInput[];
   rejected: number;
   ok: boolean;
-} {
-  const data = extractNextData(html);
-  const products = dig(data, "props.pageProps.findabilityProps.data.products");
-  const list = asArray(products);
-  if (!Array.isArray(products)) {
-    return { products: [], rejected: 0, ok: false };
-  }
+}
+
+/** Normalize a `findabilityProps.data.products` array: the one shape both the
+ * rendered page and the data route carry. */
+function normalizeRipleyProductRecords(products: unknown): RipleyListResult {
+  if (!Array.isArray(products)) return { products: [], rejected: 0, ok: false };
   const out: ProductInput[] = [];
   let rejected = 0;
-  for (const item of list) {
+  for (const item of products) {
     const norm = normalizeRipleyListItem(item);
     if (norm) out.push(norm);
     else rejected++;
   }
   return { products: out, rejected, ok: true };
+}
+
+/** Normalize a Ripley listing page from its HTML (via __NEXT_DATA__). */
+export function normalizeRipleyList(html: string): RipleyListResult {
+  const data = extractNextData(html);
+  return normalizeRipleyProductRecords(dig(data, "props.pageProps.findabilityProps.data.products"));
+}
+
+/**
+ * Normalize a Ripley listing from a Next.js data route
+ * (`/_next/data/<buildId>/<route>.json`) — the surface a generic agent is
+ * allowed to read: `robots.txt` disallows `/search/` for `User-agent: *`, but
+ * the data route backing that page carries the identical `pageProps` subtree.
+ */
+export function normalizeRipleyDataRoute(body: string): RipleyListResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { products: [], rejected: 0, ok: false };
+  }
+  return normalizeRipleyProductRecords(dig(parsed, "pageProps.findabilityProps.data.products"));
+}
+
+/** The build id every Ripley data route is namespaced by; read it from any
+ * allowed Ripley page (the build id is not secret, it ships in every page). */
+export function readRipleyBuildId(html: string): string | null {
+  const data = extractNextData(html);
+  return asString(dig(data, "buildId")) ?? null;
 }
 
 /** Normalize a Ripley product-detail page (JSON-LD Product first). */
@@ -178,7 +213,7 @@ export function normalizeRipleyDetail(html: string, sourceUrl: string): ProductI
     description: plainText(node["description"]) ?? null,
     brand: brand ?? null,
     sellerId: null,
-    sellerName: sellerRec ? asString(sellerRec["name"]) ?? null : null,
+    sellerName: sellerRec ? (asString(sellerRec["name"]) ?? null) : null,
     sponsored: false,
     attributes: {},
     categories: [],
@@ -200,7 +235,9 @@ export function normalizeRipleyDetail(html: string, sourceUrl: string): ProductI
  * `validateVariants` (see @scrapito/contracts) — a malformed entry here never
  * rejects the parent product.
  */
-function ripleyVariantImages(variant: Record<string, unknown>): { url: string; position: number }[] {
+function ripleyVariantImages(
+  variant: Record<string, unknown>,
+): { url: string; position: number }[] {
   const explicit = ripleyImages(variant["images"]);
   if (explicit.length > 0) return explicit;
   const primary = asString(variant["primaryImage"]);
@@ -214,7 +251,10 @@ const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
 /** Extract variants[]/colors[] from a Ripley SSR product record. Returns
  * `observed: false` (never fabricates) unless a genuine, non-empty
  * `variants[]` array is present. */
-function ripleyVariants(product: Record<string, unknown>): { variants: unknown[]; observed: boolean } {
+function ripleyVariants(product: Record<string, unknown>): {
+  variants: unknown[];
+  observed: boolean;
+} {
   const rawVariants = asArray(product["variants"]);
   if (rawVariants.length === 0) return { variants: [], observed: false };
 
@@ -231,12 +271,12 @@ function ripleyVariants(product: Record<string, unknown>): { variants: unknown[]
       const sku = v ? asString(v["sku"]) : undefined;
       if (!v || !sku) return null;
       const color = colorBySku.get(sku);
-      const rawHex = color ? asString(color["hex"]) ?? asString(color["colorHex"]) : undefined;
+      const rawHex = color ? (asString(color["hex"]) ?? asString(color["colorHex"])) : undefined;
       return {
         externalId: sku,
         sku,
         name: asString(v["name"]) ?? null,
-        colorName: color ? asString(color["name"]) ?? null : null,
+        colorName: color ? (asString(color["name"]) ?? null) : null,
         colorHex: rawHex && HEX_COLOR.test(rawHex) ? rawHex : null,
         size: asString(v["size"]) ?? null,
         inStock: v["inStock"] !== false,
@@ -256,7 +296,10 @@ function ripleyVariants(product: Record<string, unknown>): { variants: unknown[]
  * `variants[]` was present in the SSR payload; an incomplete/absent variant
  * array yields `variantsObserved:false, variants:[]` rather than guessing.
  */
-export function normalizeRipleyDetailNextData(html: string, sourceUrl: string): ProductInput | null {
+export function normalizeRipleyDetailNextData(
+  html: string,
+  sourceUrl: string,
+): ProductInput | null {
   const data = extractNextData(html);
   const product =
     asRecord(dig(data, "props.pageProps.product")) ??
@@ -270,7 +313,9 @@ export function normalizeRipleyDetailNextData(html: string, sourceUrl: string): 
   if (!externalId || !name || !canon) return null;
 
   const prices = asRecord(product["prices"]);
-  const regularCents = prices ? toCents(prices["listPrice"] ?? prices["normalPrice"]) : toCents(product["oldPrice"]);
+  const regularCents = prices
+    ? toCents(prices["listPrice"] ?? prices["normalPrice"])
+    : toCents(product["oldPrice"]);
   const offerCents = prices
     ? toCents(prices["offerPrice"] ?? prices["internetPrice"])
     : toCents(product["priceNumber"] ?? product["price"]);
