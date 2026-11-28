@@ -1,0 +1,24 @@
+{
+  "name": "@scrapito/cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "scrapito": "./src/index.ts"
+  },
+  "scripts": {
+    "scrapito": "bun run src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@scrapito/contracts": "workspace:*",
+    "@scrapito/ingest": "workspace:*",
+    "commander": "12.1.0",
+    "zod": "3.24.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.1.14",
+    "typescript": "5.7.2"
+  }
+}

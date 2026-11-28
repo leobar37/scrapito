@@ -421,7 +421,7 @@ describe("workspace module graph boundaries", () => {
 
   test("workspace index discovers every expected package", () => {
     expect([...index.keys()].sort()).toEqual(
-      ["@scrapito/agent", "@scrapito/api", "@scrapito/catalog", "@scrapito/contracts", "@scrapito/ingest", "@scrapito/web"].sort(),
+      ["@scrapito/agent", "@scrapito/api", "@scrapito/catalog", "@scrapito/cli", "@scrapito/contracts", "@scrapito/ingest", "@scrapito/web"].sort(),
     );
   });
 

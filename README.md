@@ -1,284 +1,266 @@
 # scrapito
 
-A Peru-only e-commerce **offer catalog** (Ripley PE, Falabella PE). It scrapes
-product prices, stores them in a shared SQLite catalog, and serves them through
-a read-only HTTP API, a web UI, and a CLI. All prices are integer **cents** in
-**PEN**.
+**On-demand Peru storefront search from your terminal.** One command queries
+Ripley, Falabella, Promart and Oechsle, normalizes the results, and prints a
+table (or JSON) of live prices in **PEN** — no database, no server, no browser.
 
-It is a Bun workspace monorepo:
+```bash
+bun run scrapito -- search "laptop gamer" --limit 5
+```
 
-| Workspace | What it is |
-|---|---|
-| **`apps/api`** | Always-on, physically read-only Hono HTTP API. Opens `@scrapito/catalog/read` only — no queue, no writes, ever. |
-| **`apps/ingest`** | The `scrap-ingest` CLI. The **only** writer: one synchronous, single-writer scraping pass per invocation, then it exits. |
-| **`apps/web`** | TanStack Start web app (SSR + client) that talks to the API over HTTP. |
-| **`packages/contracts`** | Runtime-neutral Zod schemas/types shared by all three (product/variant/offer models, offer-search codec, DTOs, error envelope). |
-| **`packages/catalog`** | Sole owner of the SQLite file. `./read` = strictly readonly; `./write` = migrations + single-writer lease + mutating stores. |
+```
+store    name                                                regular     offer       stock  url
+-------  --------------------------------------------------  ----------  ----------  -----  ---
+Oechsle  Laptop Gamer Lenovo LOQ AMD Ryzen 7 250 16GB RAM 5  S/ 6199.00  S/ 4499.00  yes    https://www.oechsle.pe/...
+Oechsle  Laptop ASUS Vivobook Go 15 Intel N150 8GB RAM 128G  S/ 1899.00  S/ 1299.00  yes    https://www.oechsle.pe/...
+Promart  Laptop Lenovo V15 G5 IRL Intel Core i3 1315U 8GB R  S/ 1919.00  S/ 1799.00  yes    https://www.promart.pe/...
+```
 
-> The golden rule: **exactly one writer at a time** (the CLI, guarded by a
-> SQLite lease), and **everything else only reads**.
+Under the hood it is a Bun workspace monorepo with two halves:
+
+- **`packages/cli`** — the `scrapito` CLI described in this README: stateless,
+  read-only, one process per lookup.
+- **The catalog stack** — `apps/ingest` (`scrap-ingest`, the only writer),
+  `packages/catalog` (shared SQLite), `apps/api` (read-only HTTP), `apps/web`
+  (TanStack Start UI). That half is a *history* of offers; the CLI is a
+  *right-now* lookup that never needs any of it.
+
+> The golden rule of the catalog half: **exactly one writer at a time**, and
+> **everything else only reads**. The `scrapito` CLI touches neither.
 
 ---
 
 ## Requirements
 
-- [Bun](https://bun.sh) ≥ 1.1 (the runtime, package manager, and test runner —
-  Node is not used).
-- For real scraping only: a Chromium-class browser via `agent-browser`
-  (`bun run browser:install`) and an honest `SCRAP_USER_AGENT`.
+- [Bun](https://bun.sh) ≥ 1.1 — runtime, package manager, and test runner.
+  Node is not used.
+- Outbound HTTPS to the four storefronts.
+
+No `.env`, no database, no API server, no `SCRAP_USER_AGENT`. The CLI sends its
+own honest, self-identifying user agent.
 
 ---
 
-## Quickstart
+## Install
 
 ```bash
-# 1. Install workspace dependencies
+git clone https://github.com/leobar37/scrapito.git
+cd scrapito
 bun install
-
-# 2. Create + migrate the SQLite catalog (writes ./data/scrap.sqlite)
-bun run db:migrate
-
-# 3. Start the read-only API on http://127.0.0.1:3000
-bun run dev:api
 ```
 
-Verify it is up (a fresh catalog is **empty** until you ingest data):
+Run it from the repo root:
 
 ```bash
-curl http://127.0.0.1:3000/health        # {"data":{"status":"ok"}}
-curl http://127.0.0.1:3000/freshness      # per-store data age (empty at first)
-curl 'http://127.0.0.1:3000/offers'       # {"data":[],"nextCursor":null,"facets":{...}}
+bun run scrapito -- --help
 ```
 
-Optionally start the web UI (needs both API base URLs; it runs on **:3001**):
+Or expose a global `scrapito` binary:
 
 ```bash
-API_BASE_URL=http://127.0.0.1:3000 \
-VITE_PUBLIC_API_BASE_URL=http://127.0.0.1:3000 \
-bun run dev:web
-# → browse http://127.0.0.1:3001/offers
+cd packages/cli && bun link
+scrapito stores
 ```
 
-To get actual offers into the catalog, run an ingestion pass (next section).
+Also available inside the workspace:
+
+```bash
+bun run --filter @scrapito/cli scrapito search "tv 55"
+```
 
 ---
 
-## Updating the catalog (ingestion)
+## Commands
 
-`scrap-ingest run <scraperId>` is the **only** way data changes. It acquires a
-single-writer lease (`writer_leases`, 60s TTL, refreshed ~10s); a second
-concurrent `run`/`discover` fails immediately with `WRITER_LOCKED` (exit 1). On
-startup it also recovers orphaned `running` rows from a crashed process.
+| Command | Purpose |
+|---|---|
+| `scrapito search <query>` | Search every store (or `--stores`) and print a table. |
+| `scrapito compare <query>` | Group results per store and point out the cheapest. |
+| `scrapito images <query> --out <dir>` | Download the first image of each matching product. |
+| `scrapito export kuati <query> --out <file>` | Emit a Kuati catalog-import batch (with resale markup). |
+| `scrapito stores` | List the four stores, their host, and their block risk. |
 
-Real scraping needs a browser and an honest user agent:
+Stores run **sequentially**, one polite request at a time per host (see
+[Politeness](#politeness-and-anti-blocking)).
+
+### `search`
 
 ```bash
-bun run browser:install          # one-time: install agent-browser
-bun run browser:doctor           # verify the browser works
-export SCRAP_USER_AGENT="YourBot/1.0 (+https://you.example/bot-info)"
-
-# Ripley PE, "tecnologia" category, pages 1–3, one JSON result line on stdout:
-bun run ingest -- run ripley-pe --category tecnologia --pages 1-3 --json
-
-# Falabella PE, keyword search, capped budget, no image downloads:
-bun run ingest -- run falabella-pe --search juguetes --max-requests 40 --no-images --json
+bun run scrapito -- search "laptop"                           # all stores, 10 each
+bun run scrapito -- search "laptop" --stores oechsle-pe,promart-pe --limit 5
+bun run scrapito -- search "laptop" --min-price 1500 --max-price 3500 --in-stock
+bun run scrapito -- search "laptop" --json > laptops.json
 ```
 
-`run` options: `--category <v>`, `--search <term>`, `--pages <n|a-b>`,
-`--max-requests <n>`, `--max-duration <ms>`, `--no-images`, `--json`. Supplied
-budgets are always clamped **down** against the scraper's own ceiling.
+| Option | Default | Meaning |
+|---|---|---|
+| `--stores <list>` | all four | Comma-separated store ids. Unknown ids abort with a listing of valid ones. |
+| `--limit <n>` | `10` | Max results **per store**. |
+| `--min-price <soles>` | — | Drop results cheaper than this (uses the offer price when present). |
+| `--max-price <soles>` | — | Drop results pricier than this. |
+| `--in-stock` | off | Keep only rows the store reports as in stock. |
+| `--json` | off | Print the raw row array instead of a table. |
 
-Result (`--json` emits exactly one line on stdout; logs go to stderr):
+`--json` emits a flat array of `ProductRow` objects — prices are **decimal
+soles** here, not cents:
 
 ```json
-{"runId":"...","scraperId":"ripley-pe","storeId":"ripley-pe","status":"completed",
- "startedAt":"...","finishedAt":"...","productsSaved":42,"productsRejected":0,
- "imagesDownloaded":40,"requestsMade":12,"error":null}
-```
-
-`status` is `completed | partial | failed` (exit 1 on `failed`).
-
-> `fixture-products` is a registered scraper used by the integration test to
-> exercise the pipeline against an injected response; it is **not** a way to
-> seed real offers.
-
-
-### Evidence-backed handoff for external agents
-
-Scrapito stops at scraper/data ownership. Selection rules, the consuming LLM,
-Discord, rendering, delivery, idempotency and retries belong to the **external
-agent**. The integration is deliberately two-step:
-
-```bash
-# 1. Run one caller-defined category target. Stdout is one InvocationResult.
-bun run ingest -- target run invocation.json
-# → {"invocationId":"external-42",...,"coverage":{"coverageId":17,...}}
-
-# 2. Read only the exact products sighted in coverage 17.
-curl 'http://127.0.0.1:3000/coverages/17/offers?limit=50'
-bun run ingest -- offers handoff 17 --limit 50 --api-base-url http://127.0.0.1:3000 --json
-```
-
-`CoverageOfferHandoff` fixes every offer to the price observation and immutable
-name/brand/canonical URL/seller snapshot captured by that coverage's sighting;
-a later run changing price or product metadata cannot leak into an older
-handoff. Its opaque cursor is coverage-bound. Partial coverage is returned as
-partial with boundary/stop reason intact.
-
-Migration `0009_product_sighting_identity_snapshot.sql` is additive. Run
-`bun run db:migrate` before producing new handoffs. Existing sightings are not
-backfilled from mutable `products`: a coverage containing a legacy sighting
-fails closed as `COVERAGE_HANDOFF_UNAVAILABLE`. This initially works where a
-coverage exists (category targets); search/legacy results with `coverage: null`
-also have no handoff.
-
----
-
-## Querying offers
-
-Four equivalent ways — all share the same validation/semantics via
-`@scrapito/contracts`.
-
-**1. Web UI** — browse `http://127.0.0.1:3001/offers?q=laptop`.
-
-**2. HTTP API** (no auth; read-only):
-
-```bash
-curl 'http://127.0.0.1:3000/offers?quality=verified_discount&sort=discount_desc&limit=10'
-curl 'http://127.0.0.1:3000/offers?store=ripley-pe&priceAccess=card&minDiscountBps=2000'
-curl 'http://127.0.0.1:3000/offers/123/history'     # price/offer history for a product
-```
-
-**3. CLI** (`offers query` validates locally, then calls the API — start the API first):
-
-```bash
-bun run ingest -- offers query --query "laptop" --sort discount_desc --json
-bun run ingest -- offers query --store ripley-pe --brand Samsung --price-access card --json
-```
-
-**4. Script** (read the catalog directly, no server needed — recommended for automation):
-
-```ts
-// scripts/my-report.ts  →  bun run scripts/my-report.ts
-import { openCatalogReader } from "@scrapito/catalog/read";
-import { decodeOfferSearchParams } from "@scrapito/contracts";
-
-const reader = openCatalogReader(process.env.SCRAP_DB_PATH ?? "data/scrap.sqlite");
-try {
-  const input = decodeOfferSearchParams(
-    new URLSearchParams({ quality: "verified_discount", sort: "discount_desc", limit: "10" }),
-  );
-  for (const o of reader.queries.searchOffers(input).data) {
-    console.log(`${o.storeId}  S/ ${(o.effectiveCents / 100).toFixed(2)}  ${o.name}`);
+[
+  {
+    "store": "oechsle-pe",
+    "name": "Laptop ASUS Vivobook Go 15 Intel N150 8GB RAM 128GB SSD",
+    "brand": "ASUS",
+    "regularPrice": 1899,
+    "offerPrice": 1299,
+    "inStock": true,
+    "imageUrl": "https://...",
+    "productUrl": "https://www.oechsle.pe/.../p"
   }
-} finally {
-  reader.close();
-}
+]
 ```
 
-### Offer search filters (`GET /offers` query params)
-
-| Param | Values | Notes |
-|---|---|---|
-| `q` | text (≤200 code points) | escaped FTS5 phrase |
-| `store` | `ripley-pe` \| `falabella-pe` | repeatable |
-| `categoryId` | positive int | repeatable |
-| `brand` | text | repeatable |
-| `quality` | `verified_discount` \| `promotional_price` | repeatable |
-| `priceAccess` | `public` \| `card` | repeatable |
-| `inStock` | `true` \| `false` | default `true` |
-| `minEffectiveCents` / `maxEffectiveCents` | int cents | min ≤ max |
-| `minDiscountBps` | 0–10000 | `2000` = 20% |
-| `sort` | `relevance` \| `discount_desc` \| `price_asc` \| `price_desc` \| `updated_desc` | `relevance` requires `q`; default `discount_desc` (or `relevance` when `q` is present) |
-| `cursor` | opaque | keyset pagination |
-| `limit` | 1–100 | default 24 |
-
-Response: `{ data: OfferSummary[], nextCursor: string | null, facets: {...} }`.
-
-### Scheduled report (bundled example)
-
-`scripts/reports/` ships a ready-made "best computer-tech deals" report:
+### `compare`
 
 ```bash
-# read-only report → writes reports/tech-deals/<timestamp>/{report.md,offers.csv,offers.json}
-bun run scripts/reports/tech-deals.ts --min-discount-bps 2000 --top 30
-
-# cron/systemd wrapper: optionally refresh data first (REFRESH=1), then report
-REFRESH=1 SCRAP_USER_AGENT="YourBot/1.0 (+https://you.example)" \
-  ./scripts/reports/refresh-and-report.sh --min-discount-bps 2000
+bun run scrapito -- compare "iphone 15" --limit 8
 ```
 
-Schedule it with cron (daily 07:00):
+Prints each store's cheapest hits and ends with a `Más barato: …` line. It does
+not download images and has no `--json`/price filters — use `search --json` for
+machine-readable work.
 
-```cron
-0 7 * * * cd /path/to/scrapito && REFRESH=1 SCRAP_USER_AGENT="YourBot/1.0 (+https://you.example)" ./scripts/reports/refresh-and-report.sh >> /tmp/tech-deals.log 2>&1
+### `images`
+
+```bash
+bun run scrapito -- images "laptop" --out ./out/laptops --limit 10
+# → Descargadas 8/10 imágenes en ./out/laptops
 ```
 
----
+One HTTP GET per product, first image only, no retries. Files are named
+`NN-<store>-<slug>.<ext>` and the extension comes from the response
+content-type. Per-product failures are logged to stderr and do not abort the run.
 
-## CLI reference — `scrap-ingest`
+### `export kuati`
 
-Invoke as `bun run ingest -- <args>` (or `bun run --filter @scrapito/ingest scrap-ingest <args>`).
+```bash
+bun run scrapito -- export kuati "laptop" --out ./kuati-laptops.json --markup 1.4
+```
 
-| Command | Writes? | Purpose |
-|---|:--:|---|
-| `db migrate` | yes | apply pending migrations (idempotent) |
-| `db reset --yes` | yes | DROP and recreate the database (destructive) |
-| `browser install` / `browser doctor` | no | manage/verify agent-browser |
-| `stores list` | no | list configured stores |
-| `scrapers list` | no | list registered scrapers + their defaults |
-| `scrapers validate <fileOrId>` | no | offline static + fixture validation (no network/browser) |
-| `discover list` / `discover run <id>` | discover: yes | local-only reconnaissance; never auto-registers a scraper |
-| `run <scraperId> [opts]` | **yes** | synchronous ingestion — the only command that saves products |
-| `target run [file]` | **yes** | one typed target Invocation; category results include a handoff-ready `coverageId` |
-| `offers query [opts]` | no | offer search via `GET /offers` |
-| `offers handoff <coverageId> [opts]` | no | exact sighted data via `GET /coverages/:coverageId/offers` |
+Writes `{ "source": "scrapito", "products": [...] }` in the shape Kuati's
+`AgentCatalogImportProductInput` accepts:
 
-Registered scrapers: `ripley-pe`, `falabella-pe` (`fixture-products` is
-test-only). Stores: `ripley-pe`, `falabella-pe`.
+- `costPrice` = scraped offer (or regular) price, 2-decimal string in soles;
+- `basePrice` = `costPrice × --markup` (default `1.4`), 2-decimal string;
+- `images` = the first image as `{ "kind": "url", "url": … }`;
+- `externalRef` = `{ "source": "scrapito", "canonicalUrl": … }`;
+- `unit` is always `"unidad"`, `isActive` always `true`.
 
----
-
-## HTTP API reference
-
-All routes are `GET`. Standard resources use `{ data }`; `/offers` uses
-`{ data, nextCursor, facets }`; the coverage handoff is its schema-valid
-`CoverageOfferHandoff`; failures use `{ error: { code, message, details? } }`.
-
-| Route | Returns |
-|---|---|
-| `/health` | `{ data: { status: "ok" } }` |
-| `/stores` | configured stores |
-| `/categories?store=` | categories (placeholder) |
-| `/products?store=&cursor=&limit=` | product page (keyset) |
-| `/products/:id` | product detail + active variants |
-| `/products/:id/prices` | price observations |
-| `/offers?...` | offer search (see filters above) |
-| `/offers/:productId/history` | offer/price history |
-| `/coverages/:coverageId/offers?cursor=&limit=` | exact evidence-backed offers sighted by one coverage |
-| `/updates?store=&cursor=&limit=` | recent ingestion runs |
-| `/freshness` | data age per store |
-| `/images/:sha256` | image bytes (64-hex sha) |
+Rows without a positive price are skipped (they cannot be a resale cost basis).
+Any `target` other than `kuati` exits non-zero. These are **new product drafts**
+— Kuati never matches them against existing products.
 
 ---
 
-## Configuration (environment variables)
+## Stores
 
-| Variable | Used by | Default | Purpose |
+| id | Store | Search strategy | Block risk |
 |---|---|---|---|
-| `SCRAP_DB_PATH` | catalog (read+write) | `./data/scrap.sqlite` | shared SQLite file |
-| `SCRAP_STORAGE_DIR` | ingest, api | `./storage` | content-addressed image bytes |
-| `SCRAP_USER_AGENT` | ingest | — | **required** for `run`/`discover`; must be honest |
-| `SCRAP_DISCOVERY_DIR` | ingest | `./data/discovery` | discovery artifacts |
-| `AGENT_BROWSER_BIN` | ingest | `node_modules/.bin/agent-browser` | browser binary |
-| `AGENT_BROWSER_DEFAULT_TIMEOUT` | ingest | `25000` | per-op timeout (ms) |
-| `AGENT_BROWSER_LIVE` | ingest | — | gate for `test:live` |
-| `SCRAP_HOST` / `SCRAP_PORT` | api | `127.0.0.1` / `3000` | API bind address |
-| `SCRAP_PUBLIC_READS` | api | `false` | must be exactly `true` to bind a non-loopback host |
-| `WEB_ORIGIN` | api | — | comma-separated exact origins allowed by CORS (GET/HEAD/OPTIONS only) |
-| `SCRAP_API_BASE_URL` | ingest (`offers query` / `offers handoff`) | `http://127.0.0.1:3000` | read-only API base for the CLI |
-| `API_BASE_URL` | web (server) | — | **required**; server-only Hono API base for SSR |
-| `VITE_PUBLIC_API_BASE_URL` | web (browser) | — | **required**; browser-visible Hono API base |
+| `promart-pe` | Promart | Public VTEX Search API (JSON) | low |
+| `oechsle-pe` | Oechsle | Public VTEX Search API (JSON) | low |
+| `falabella-pe` | Falabella | Search results page (SSR HTML) | may need a browser/unblocker |
+| `ripley-pe` | Ripley | Next.js `_next/data` route, build id read from an allowed page | may need a browser/unblocker |
+
+Ripley's `/search/` page is disallowed by `robots.txt` for generic agents; the
+CLI instead reads the Next.js `buildId` from a category page and fetches the
+Data route backing that same search, which carries the identical product
+subtree.
+
+A store that fails (403, challenge page, timeout) is reported on **stderr** and
+simply contributes zero rows — the other stores still print. The command only
+fails when you pass an invalid store id or a broken export target, so pipelines
+never silently misinterpret a blocked store as "no products":
+
+```
+[scrapito] ripley-pe: unavailable — blocked (403): unexpected status 403 — likely needs a browser/unblocker (e.g. ZenRows)
+```
+
+---
+
+## Politeness and anti-blocking
+
+`packages/cli/src/http.ts` is the only network entry point:
+
+- **Honest UA**: `scrapito-cli/1.0 (+https://github.com/leobar37/scrapito; on-demand, low-volume)`.
+- **Per-host pacing**: minimum **1.2 s** between two requests to the same host;
+  stores are queried **sequentially**, never concurrently.
+- **Timeout**: 20 s per request (AbortController).
+- **Challenge detection**: non-2xx and bot-protection bodies are turned into
+  `BlockedError` — shared with the ingest app's crawl policy — so failures are
+  reported instead of producing a misleading empty table.
+- **No cache, no queue, no database, no browser**: each invocation is a handful
+  of requests and then the process exits.
+
+This is a low-volume, on-demand lookup tool. Do not loop it as a crawler; for
+bulk/historical ingestion use `scrap-ingest` (below), which has an allowlist,
+robots.txt handling, a circuit breaker, budgets, and a single-writer lease.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `[scrapito] falabella-pe: unavailable — blocked (403)` | Cloudflare/challenge. Retry later, or use `--stores promart-pe,oechsle-pe`, or back the store with a browser/unblocker. |
+| `unknown store(s): …, (expected one of …)` | Typo in `--stores`; run `scrapito stores` for valid ids. |
+| Empty table | No matches, or every store was blocked — check the stderr lines. |
+| `Esperando…`/slow first result | Per-host pacing, and Ripley needs an extra request to read `buildId`. |
+| `Descargadas 0/10` | Image hosts blocked, or the results carry no image URL. |
+| Table columns truncated at 50/60 chars | Display only — use `--json` for full values. |
+
+---
+
+## Testing
+
+```bash
+bun run --filter @scrapito/cli test        # unit tests for the CLI (offline)
+bun run --filter @scrapito/cli typecheck
+bun run test                               # every workspace package + integration
+```
+
+CLI tests cover money/cent conversions, row flattening and filters, store-list
+parsing, and the Kuati export mapping. Nothing in the suite hits the network.
+
+---
+
+## The catalog half (ingestion, API, web)
+
+Use this when you need history, price tracking, or a queryable catalog instead
+of a one-shot lookup.
+
+```bash
+bun run db:migrate        # create ./data/scrap.sqlite
+bun run dev:api           # read-only API on http://127.0.0.1:3000
+
+# The only writer: one synchronous pass, guarded by a 60s single-writer lease.
+export SCRAP_USER_AGENT="YourBot/1.0 (+https://you.example/bot-info)"
+bun run ingest -- run oechsle-pe --category tecnologia --pages 1-2 --json
+```
+
+Then query it through the web UI (`bun run dev:web`, port 3001), the HTTP API
+(`GET /offers`, `/products`, `/coverages/:id/offers`, …), or the ingest CLI
+(`offers query`, `offers handoff <coverageId>`). Conventions:
+
+- all prices stored as **integer cents** in **PEN**;
+- `verified_discount` requires a regular price strictly above the effective
+  price; otherwise the offer is `promotional_price`;
+- a concurrent `run`/`discover` fails fast with `WRITER_LOCKED`;
+- `apps/api` opens the catalog read-only and exposes GET routes only.
+
+Full details live in [`AGENTS.md`](./AGENTS.md) and in the CLI's own help
+(`bun run ingest -- --help`).
+
+Registered scrapers: `ripley-pe`, `falabella-pe`, `promart-pe`, `oechsle-pe`
+(`fixture-products` is test-only).
 
 ---
 
@@ -286,11 +268,13 @@ All routes are `GET`. Standard resources use `{ data }`; `/offers` uses
 
 ```
 apps/
-  api/      read-only Hono HTTP API      (src/app.ts routes, serve.ts, cors.ts)
-  ingest/   scrap-ingest CLI + scrapers  (src/cli, policy, scrapers, images, discovery)
-  web/      TanStack Start web app        (src/routes, src/lib api client)
+  api/      read-only Hono HTTP API        (routes, bind gate, CORS)
+  ingest/   scrap-ingest CLI + scrapers    (policy, scrapers, images, discovery)
+  web/      TanStack Start web app         (routes, API client)
+  agent/    scrap-agent one-shot invoker   (scrap-agent-cli over pi)
 packages/
-  contracts/  shared Zod schemas/types/codecs (no bun:sqlite/fs/Hono/browser)
+  cli/        scrapito — stateless storefront search CLI   ← this README
+  contracts/  shared Zod schemas/types/codecs (runtime-neutral)
   catalog/    SQLite owner: read/ (readonly) + write/ (migrations, lease, stores)
 scripts/
   reports/  ready-made report + cron wrapper
@@ -299,78 +283,14 @@ tests/
   live/         opt-in smoke tests against real sites (never in CI)
 ```
 
-## Architecture
+`packages/cli` is deliberately thin: it imports the **reviewed normalizers**
+from `@scrapito/ingest` (`apps/ingest/src/scrapers/*/normalize.ts`) plus
+`isChallengeBody` from the crawl policy, and nothing else — no catalog, no
+database, no browser, no scrape framework. That keeps one source of truth for
+how each storefront's payload becomes a product.
 
-```
-                 ┌──────────────┐        HTTP (GET only)      ┌──────────────┐
-   Human/Agent → │  apps/web    │ ───────────────────────────▶│   apps/api   │
-                 │ (TanStack    │                              │ (Hono, read- │
-                 │  Start SSR)  │                              │  only)       │
-                 └──────────────┘                              └──────┬───────┘
-                                                                        │ @scrapito/catalog/read
-                                                                        ▼
-   External Agent/Operator                                    ┌──────────────┐
-        │ `scrap-ingest run <id> --json`                       │  scrap.sqlite │
-        ▼                                                       │  (WAL)       │
- ┌──────────────┐   @scrapito/catalog/write + writer_leases    └──────────────┘
- │ apps/ingest  │ ─────────────────────────────────────────────────────▲
- │ (CLI, one    │                                                       │
- │  writer at   │───────────────────────────────────────────────────────┘
- │  a time)     │
- └──────────────┘
-```
-
-Every network call in `apps/ingest` flows through one policy chokepoint
-(allowlist, robots.txt, circuit breaker, SSRF guard). Scrapers receive only a
-registered id plus Zod-validated params — never source code, module paths, or
-raw URLs.
-
-## Package boundaries (enforced by `tests/integration/security.test.ts`)
-
-- `apps/api` imports only `@scrapito/contracts` and `@scrapito/catalog/read` —
-  never `@scrapito/catalog/write`, `@scrapito/ingest`, `agent-browser`,
-  discovery, the scraper registry, or a scrape runner.
-- `apps/ingest` imports `@scrapito/contracts` + both catalog subpaths — never
-  `apps/api` or `apps/web`.
-- `apps/web` imports only `@scrapito/contracts` — never `@scrapito/catalog` or
-  `@scrapito/ingest`; every loader talks to `apps/api` over HTTP.
-- `apps/ingest/src/scrapers/registry.ts` and `apps/ingest/src/discovery/**`
-  never import each other — discovery is local-only, never server-reachable.
-
-## How offers are classified
-
-Every priced product is classified at query time (`deriveOffer` in
-`@scrapito/contracts`, mirrored by the `current_offers` SQL view): the
-effective price is the lower of `offerCents ?? regularCents` and `cardCents`
-(ties prefer the public price). `verified_discount` requires a positive
-`regularCents` strictly above the effective price; a card/promo price without a
-trustworthy regular price is `promotional_price`; a row with neither an offer
-nor a card price is not an offer. Card-only pricing is disclosed via
-`priceAccess: "card"` and separately filterable.
-
----
-
-## Testing
-
-```bash
-bun run typecheck            # every workspace package
-bun run test                 # unit tests (all packages) + tests/integration
-bun run test:integration     # cross-app pipeline + security/boundary tests
-bun run test:live            # opt-in: AGENT_BROWSER_LIVE=1 + SCRAP_USER_AGENT (never CI)
-bun run build:web            # apps/web client + SSR bundle
-```
-
-## Troubleshooting
-
-| Symptom | Cause / fix |
-|---|---|
-| `WRITER_LOCKED` | Another `run`/`discover` holds the lease. Wait for it to finish; never run two at once. |
-| `DB_NOT_READY` / "pending migrations" | Run `bun run db:migrate` first. |
-| `POLICY_DENIED` on `run` | `SCRAP_USER_AGENT` is unset, or the target host is not allowlisted. |
-| API returns empty `/offers` | The catalog has no data yet — run an ingestion pass. |
-| API won't bind a public host | Set `SCRAP_PUBLIC_READS=true` (loopback-only otherwise). |
-| Web app throws on startup | Both `API_BASE_URL` and `VITE_PUBLIC_API_BASE_URL` must be set. |
-| `CIRCUIT_OPEN` / `BUDGET_EXHAUSTED` / `CHALLENGE_DETECTED` | Expected policy back-pressure during scraping; retry later or lower the budget. |
-
-For architecture, conventions, and contributor guidance see
-[`AGENTS.md`](./AGENTS.md).
+The catalog half keeps hard package boundaries (enforced by
+`tests/integration/security.test.ts`): `apps/api` never imports
+`@scrapito/catalog/write` or `apps/ingest`; `apps/web` talks to the API over
+HTTP only; `apps/ingest/src/scrapers/registry.ts` and `discovery/**` never
+import each other.

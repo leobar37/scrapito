@@ -101,6 +101,23 @@
         "typescript": "5.7.2",
       },
     },
+    "packages/cli": {
+      "name": "@scrapito/cli",
+      "version": "1.0.0",
+      "bin": {
+        "scrapito": "./src/index.ts",
+      },
+      "dependencies": {
+        "@scrapito/contracts": "workspace:*",
+        "@scrapito/ingest": "workspace:*",
+        "commander": "12.1.0",
+        "zod": "3.24.1",
+      },
+      "devDependencies": {
+        "@types/bun": "1.1.14",
+        "typescript": "5.7.2",
+      },
+    },
     "packages/contracts": {
       "name": "@scrapito/contracts",
       "version": "1.0.0",
@@ -441,6 +458,8 @@
     "@scrapito/api": ["@scrapito/api@workspace:apps/api"],
 
     "@scrapito/catalog": ["@scrapito/catalog@workspace:packages/catalog"],
+
+    "@scrapito/cli": ["@scrapito/cli@workspace:packages/cli"],
 
     "@scrapito/contracts": ["@scrapito/contracts@workspace:packages/contracts"],
 

@@ -9,6 +9,7 @@
     "dev:web": "bun run --filter @scrapito/web dev",
     "build:web": "bun run --filter @scrapito/web build",
     "ingest": "bun run --filter @scrapito/ingest scrap-ingest",
+    "scrapito": "bun run --filter @scrapito/cli scrapito",
     "agent": "bun run apps/agent/src/cli.ts",
     "build:agent": "bun run --filter @scrapito/agent build",
     "typecheck": "bun run --filter '*' typecheck",
