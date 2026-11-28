@@ -61,8 +61,11 @@ import type {
 import { ScrapeRunner } from "../../apps/ingest/src/app/scrape-runner.ts";
 import { CrawlPolicy, type HttpFetch } from "../../apps/ingest/src/policy/crawl-policy.ts";
 import { FakeClock } from "../../apps/ingest/src/policy/clock.ts";
+import { Scheduler } from "../../apps/ingest/src/policy/scheduler.ts";
 import { ALLOW_ALL_ROBOTS } from "../../apps/ingest/src/policy/testkit.ts";
 import { getScraper } from "../../apps/ingest/src/scrapers/registry.ts";
+import { readRipleyBuildId } from "../../apps/ingest/src/scrapers/ripley-pe/normalize.ts";
+import { extractNextData } from "../../apps/ingest/src/util/html-extract.ts";
 import {
   adaptTargetInvocation,
   CAPABILITY_SUPPORT_MATRIX,
@@ -174,6 +177,23 @@ function manifest(
   };
   return InvocationContextSchema.parse(raw);
 }
+interface FixtureRoute {
+  body: string;
+  contentType: string;
+}
+
+/** An allowed Ripley page the scraper reads only for the Next.js build id. */
+const RIPLEY_BUILD_ID_PAGE = "https://simple.ripley.com.pe/tecnologia";
+
+/** The build id namespacing every Ripley data route, taken from the same
+ * checked-in fixture the search cell is validated against. */
+const RIPLEY_BUILD_ID = (() => {
+  const html = readFileSync(join(ROOT, FIXTURE_BY_SITE["ripley-pe"].path), "utf8");
+  const buildId = readRipleyBuildId(html);
+  if (!buildId) throw new Error("ripley fixture __NEXT_DATA__ carries no buildId");
+  return buildId;
+})();
+
 function expectedFixtureUrl(invocation: InvocationContext): string {
   const value = invocation.target.kind === "category"
     ? invocation.target.externalId
@@ -184,9 +204,11 @@ function expectedFixtureUrl(invocation: InvocationContext): string {
         })();
   const encoded = encodeURIComponent(value);
   if (invocation.site === "ripley-pe") {
+    // `robots.txt` disallows `/search/` for generic agents, so the scraper
+    // reads the identical product subtree from the data route backing it.
     return invocation.strategy === "category"
       ? `https://simple.ripley.com.pe/${value}?page=1`
-      : `https://simple.ripley.com.pe/search/${encoded}?page=1`;
+      : `https://simple.ripley.com.pe/_next/data/${RIPLEY_BUILD_ID}/search/${encoded}.json?page=1`;
   }
   if (invocation.site === "falabella-pe") {
     return invocation.strategy === "category"
@@ -197,6 +219,41 @@ function expectedFixtureUrl(invocation: InvocationContext): string {
     return `https://www.oechsle.pe/api/catalog_system/pub/products/search/${encoded}?_from=0&_to=49`;
   }
   return `https://www.promart.pe/api/catalog_system/pub/products/search/${encoded}?_from=0&_to=49`;
+}
+
+/** Every fixture route one invocation is expected to request. Only Ripley's
+ * search cell needs a bootstrap request (the build-id page) before its data
+ * route; the other cells fetch exactly one URL. */
+function expectedFixtureUrls(invocation: InvocationContext): string[] {
+  const contentUrl = expectedFixtureUrl(invocation);
+  return invocation.site === "ripley-pe" && invocation.strategy === "search"
+    ? [RIPLEY_BUILD_ID_PAGE, contentUrl]
+    : [contentUrl];
+}
+
+/** Serve an invocation's checked-in fixture over the routes the scraper is
+ * allowed to read. For Ripley search the build-id page answers with the same
+ * HTML fixture (which carries the id), and the data route answers with the
+ * `pageProps` subtree of that fixture — exactly what the real
+ * `/_next/data/...json` body contains. */
+function fixtureRoutes(invocation: InvocationContext): Map<string, FixtureRoute> {
+  const fixture = FIXTURE_BY_SITE[invocation.site];
+  const body = readFileSync(join(ROOT, fixture.path), "utf8");
+  const routes = new Map<string, FixtureRoute>();
+  if (invocation.site === "ripley-pe" && invocation.strategy === "search") {
+    const nextData = extractNextData<{ props?: { pageProps?: unknown } }>(body);
+    if (!nextData?.props?.pageProps) {
+      throw new Error("ripley fixture carries no props.pageProps for the data route");
+    }
+    routes.set(RIPLEY_BUILD_ID_PAGE, { body, contentType: "text/html; charset=utf-8" });
+    routes.set(expectedFixtureUrl(invocation), {
+      body: JSON.stringify({ pageProps: nextData.props.pageProps }),
+      contentType: "application/json",
+    });
+    return routes;
+  }
+  routes.set(expectedFixtureUrl(invocation), { body, contentType: fixture.contentType });
+  return routes;
 }
 
 class ParallelDeterministicSession implements AgentSessionRunner {
@@ -255,18 +312,21 @@ class FixtureCatalogExecutor implements IngestExecutor {
       const scraper = getScraper(adapted.scraperId);
       if (!scraper) throw new Error(`missing static scraper ${adapted.scraperId}`);
       const fixture = FIXTURE_BY_SITE[invocation.site];
-      const expectedUrl = expectedFixtureUrl(invocation);
+      const routes = fixtureRoutes(invocation);
       const expectedHost = adapted.site.hosts[0];
       const httpFetch: HttpFetch = async (url, init) => {
         const parsed = new URL(url);
-        if (url !== expectedUrl || parsed.hostname !== expectedHost || init.method !== "GET") {
-          throw new Error(`unexpected fixture HTTP route: ${init.method} ${url}; expected GET ${expectedUrl}`);
+        const route = routes.get(url);
+        if (!route || parsed.hostname !== expectedHost || init.method !== "GET") {
+          throw new Error(
+            `unexpected fixture HTTP route: ${init.method} ${url}; expected GET ${[...routes.keys()].join(" | ")}`,
+          );
         }
         this.requestedUrls.push(url);
         return {
           status: 200,
-          headers: { "content-type": fixture.contentType },
-          body: readFileSync(join(ROOT, fixture.path), "utf8"),
+          headers: { "content-type": route.contentType },
+          body: route.body,
         };
       };
       const clock = new FakeClock(0);
@@ -276,6 +336,18 @@ class FixtureCatalogExecutor implements IngestExecutor {
           httpFetch,
           robotsFetch: ALLOW_ALL_ROBOTS,
           clock,
+          // Zero settle delays: this FakeClock never advances, so any positive
+          // per-host spacing would park a second request forever (Ripley search
+          // reads a build-id page before its data route). Pacing itself is
+          // covered by the scheduler tests; this harness only routes bytes.
+          scheduler: new Scheduler({
+            clock,
+            documentDelayMinMs: 0,
+            documentDelayMaxMs: 0,
+            imageDelayMinMs: 0,
+            imageDelayMaxMs: 0,
+            random: () => 0.5,
+          }),
           random: () => 0.5,
         }),
         catalog: this.writer.catalog,
@@ -760,7 +832,8 @@ describe("P-007 manifest to fake OMP to fixed runner to catalog", () => {
       expect(executor.maxObserved).toBe(1);
       expect(writeGate.maxObserved).toBe(1);
       expect(executions.every(({ result, states }) => result.status === "completed" && states.at(-1) === "terminal")).toBe(true);
-      expect(executions.map(({ result }) => result.usage.requests)).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+      // Ripley search spends one extra request reading the build-id page.
+      expect(executions.map(({ result }) => result.usage.requests)).toEqual([1, 2, 1, 1, 1, 1, 1, 1]);
       expect(executions.reduce((sum, { result }) => sum + result.usage.productsSaved, 0)).toBe(20);
       expect(executions.every(({ result }) =>
         result.usage.llm?.costUsd === 0.001 && result.usage.imagesDownloaded === 0 && result.error === null,
@@ -769,7 +842,7 @@ describe("P-007 manifest to fake OMP to fixed runner to catalog", () => {
         result.coverage?.status === "complete" && result.coverage.authoritative === false,
       )).toBe(true);
       expect(executions.filter(({ result }) => result.strategy === "search").every(({ result }) => result.coverage === null)).toBe(true);
-      expect([...executor.requestedUrls].sort()).toEqual(invocations.map(expectedFixtureUrl).sort());
+      expect([...executor.requestedUrls].sort()).toEqual(invocations.flatMap(expectedFixtureUrls).sort());
 
       expect(sqliteCount(writer, "scraper_runs")).toBe(8);
       expect(sqliteCount(writer, "target_coverages")).toBe(4);

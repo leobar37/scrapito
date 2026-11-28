@@ -6,10 +6,16 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import type { ProductInput } from "@scrapito/contracts";
+import { ScrapError, type ProductInput } from "@scrapito/contracts";
 import { defineScraper } from "../define-scraper.ts";
 import { resolvePages } from "../pages.ts";
-import { normalizeRipleyDetail, normalizeRipleyDetailNextData, normalizeRipleyList } from "./normalize.ts";
+import {
+  normalizeRipleyDataRoute,
+  normalizeRipleyDetail,
+  normalizeRipleyDetailNextData,
+  normalizeRipleyList,
+  readRipleyBuildId,
+} from "./normalize.ts";
 
 const BASE = "https://simple.ripley.com.pe";
 
@@ -30,18 +36,59 @@ const paramsSchema = z.object({
    *  list normalizer. Useful for daily homepage snapshots. */
   home: z.boolean().optional(),
 });
-function listUrls(params: z.infer<typeof paramsSchema>): string[] {
-  if (params.urls && params.urls.length > 0) return params.urls;
-  if (params.home) return [`${BASE}/`];
-  const pages = resolvePages(params.pages);
-  if (params.search) {
-    const term = encodeURIComponent(params.search);
-    return pages.map((page) => `${BASE}/search/${term}?page=${page}`);
+/**
+ * Ripley's `robots.txt` disallows `/search/` for `User-agent: *`, so the HTML
+ * search page is off-limits — and it answers `000` to our honest crawler UA
+ * anyway. The Next.js data route that backs that page carries the identical
+ * `pageProps.findabilityProps.data.products` subtree and is NOT disallowed, so
+ * the free-text search surface is addressed through it.
+ */
+const BUILD_ID_PAGE = `${BASE}/tecnologia`;
+
+/** One listing fetch: the data route returns JSON, everything else HTML. */
+interface RipleyListTarget {
+  url: string;
+  kind: "html" | "data";
+}
+
+function htmlTargets(params: z.infer<typeof paramsSchema>): RipleyListTarget[] {
+  if (params.urls && params.urls.length > 0) {
+    return params.urls.map((url) => ({ url, kind: "html" }));
   }
+  if (params.home) return [{ url: `${BASE}/`, kind: "html" }];
   if (params.category) {
-    return pages.map((page) => `${BASE}/${params.category}?page=${page}`);
+    const pages = resolvePages(params.pages);
+    return pages.map((page) => ({ url: `${BASE}/${params.category}?page=${page}`, kind: "html" }));
   }
   return [];
+}
+
+/** Resolve the build id from an allowed page (one extra document fetch). */
+async function resolveBuildId(
+  ctx: Parameters<typeof ripleyProductsScraper.scrape>[0],
+): Promise<string | null> {
+  // `bypassCache`: this page is shared with the category crawl, and a fresh cache
+  // hit answers with an empty body (only the hash is stored), which looks exactly
+  // like a build id that vanished. The build id must come from a live document.
+  const res = await ctx.http.fetch(BUILD_ID_PAGE, { class: "document", bypassCache: true });
+  return readRipleyBuildId(res.body);
+}
+
+async function listTargets(
+  ctx: Parameters<typeof ripleyProductsScraper.scrape>[0],
+  params: z.infer<typeof paramsSchema>,
+): Promise<RipleyListTarget[]> {
+  if (!params.search) return htmlTargets(params);
+  const buildId = await resolveBuildId(ctx);
+  if (!buildId) {
+    // Never silently ingest nothing: a missing build id is a shape change.
+    throw new ScrapError("NO_NEXT_DATA", `no buildId on ${BUILD_ID_PAGE}`);
+  }
+  const term = encodeURIComponent(params.search);
+  return resolvePages(params.pages).map((page) => ({
+    url: `${BASE}/_next/data/${buildId}/search/${term}.json?page=${page}`,
+    kind: "data",
+  }));
 }
 
 export const ripleyProductsScraper = defineScraper({
@@ -55,29 +102,31 @@ export const ripleyProductsScraper = defineScraper({
     const listHtml = readFileSync(join(dir, "list.html"), "utf8");
     const detailHtml = readFileSync(join(dir, "detail.html"), "utf8");
     const { products } = normalizeRipleyList(listHtml);
-    const detail = normalizeRipleyDetail(
-      detailHtml,
-      `${BASE}/laptop-hp-15-2000389084910p`,
-    );
+    const detail = normalizeRipleyDetail(detailHtml, `${BASE}/laptop-hp-15-2000389084910p`);
     return detail ? [...products, detail] : products;
   },
   async scrape(ctx): Promise<{ pagesProcessed: number; productsSeen: number }> {
     const params = ctx.params;
-    const urls = listUrls(params);
+    const targets = await listTargets(ctx, params);
     let pagesProcessed = 0;
     let productsSeen = 0;
-    for (const url of urls) {
-      const res = await ctx.http.fetch(url, { class: "document" });
+    for (const target of targets) {
+      const res = await ctx.http.fetch(target.url, { class: "document" });
       pagesProcessed++;
       if (res.notModified) continue;
-      const { products, ok } = normalizeRipleyList(res.body);
+      const { products, ok } =
+        target.kind === "data" ? normalizeRipleyDataRoute(res.body) : normalizeRipleyList(res.body);
       if (!ok) {
-        ctx.logger.warn("ripley list assertion failed", { url });
+        ctx.logger.warn("ripley list assertion failed", { url: target.url });
         continue;
       }
       for (const product of products) {
         productsSeen++;
-        const listSnap: ProductInput = { ...product, sourceUrl: url, sourceHash: res.bodyHash ?? undefined };
+        const listSnap: ProductInput = {
+          ...product,
+          sourceUrl: target.url,
+          sourceHash: res.bodyHash ?? undefined,
+        };
         if (params.detail && !ctx.budget.isExhausted()) {
           const enriched = await followDetail(ctx, listSnap);
           if (enriched) {
@@ -110,7 +159,8 @@ async function followDetail(
     return {
       ...base,
       description: detail.description ?? base.description ?? null,
-      attributes: Object.keys(detail.attributes ?? {}).length > 0 ? detail.attributes : base.attributes,
+      attributes:
+        Object.keys(detail.attributes ?? {}).length > 0 ? detail.attributes : base.attributes,
       images: detail.images.length > 0 ? detail.images : base.images,
       variants: detail.variantsObserved ? detail.variants : base.variants,
       variantsObserved: detail.variantsObserved || base.variantsObserved,
