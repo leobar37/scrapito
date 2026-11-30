@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./sha256.ts";
 import type { ProductInput } from "./schemas.ts";
 import { stripTrackingUrl } from "./strip-tracking.ts";
 
@@ -86,6 +86,6 @@ function canonicalContent(product: ContentHashProduct): JsonObject {
 
 export function computeContentIdentityHashV1(product: ContentHashProduct): `sha256:${typeof CONTENT_IDENTITY_HASH_VERSION}:${string}` {
   const canonical = JSON.stringify(canonicalContent(product));
-  const hex = createHash("sha256").update(canonical, "utf8").digest("hex");
+  const hex = sha256Hex(canonical);
   return `sha256:${CONTENT_IDENTITY_HASH_VERSION}:${hex}`;
 }

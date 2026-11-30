@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "avileo-catalog": {
+      "source": "leobar37/elena-tech",
+      "sourceType": "github",
+      "skillPath": "skills/avileo-catalog/SKILL.md",
+      "computedHash": "95432bb492ae9b5974c261474384bd71682876d9a2c7d3d57c562caecb217c92"
+    }
+  }
+}

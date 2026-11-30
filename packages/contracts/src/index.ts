@@ -15,3 +15,4 @@ export * from "./content-hash.ts";
 export * from "./strip-tracking.ts";
 export * from "./price-fingerprint.ts";
 export * from "./snapshot.ts";
+export * from "./sha256.ts";

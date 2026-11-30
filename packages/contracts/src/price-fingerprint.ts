@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./sha256.ts";
 import type { PriceInput } from "./schemas.ts";
 
 export const PRICE_FINGERPRINT_VERSION = "price-v1" as const;
@@ -9,6 +9,6 @@ export function computePriceFingerprintHashV1(price: Pick<PriceInput, "regularCe
     offer: price.offerCents ?? null,
     card: price.cardCents ?? null,
   });
-  const hex = createHash("sha256").update(canonical, "utf8").digest("hex");
+  const hex = sha256Hex(canonical);
   return `sha256:${PRICE_FINGERPRINT_VERSION}:${hex}`;
 }

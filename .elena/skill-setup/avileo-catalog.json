@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "managedBy": "elena skill setup",
+  "skill": "avileo-catalog",
+  "product": "avileo",
+  "mode": "dev",
+  "directory": "/home/leobar37/code/scrap-many",
+  "sourceRoot": "/home/leobar37/code/theelena",
+  "sourceBranch": "main",
+  "sourceSkillDirectory": "/home/leobar37/code/theelena/apps/avileo/agent-skills/skills/avileo-catalog",
+  "localCliEntry": "/home/leobar37/code/theelena/apps/avileo/agent-cli/src/index.ts",
+  "service": "backend",
+  "baseUrl": "http://100.83.90.33:4000",
+  "alias": "catalog-main",
+  "aliasPath": "/home/leobar37/.local/bin/catalog-main",
+  "credentialPath": "/home/leobar37/.config/avileo/profiles/catalog-main.json",
+  "skillDirectories": [
+    "/home/leobar37/code/scrap-many/.agents/skills/avileo-catalog",
+    "/home/leobar37/code/scrap-many/.claude/skills/avileo-catalog"
+  ],
+  "manifestPath": "/home/leobar37/code/scrap-many/.elena/skill-setup/avileo-catalog.json"
+}

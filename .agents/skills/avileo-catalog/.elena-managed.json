@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "managedBy": "elena skill setup",
+  "mode": "dev",
+  "skill": "avileo-catalog",
+  "product": "avileo",
+  "sourceRoot": "/home/leobar37/code/theelena",
+  "sourceBranch": "main",
+  "localCliEntry": "/home/leobar37/code/theelena/apps/avileo/agent-cli/src/index.ts",
+  "alias": "catalog-main",
+  "baseUrl": "http://100.83.90.33:4000"
+}
